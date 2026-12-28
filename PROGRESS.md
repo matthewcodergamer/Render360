@@ -19,6 +19,36 @@ Branch: `claude/xbox-360-emulator-optimization-74g72w`. Test title: Banjo-Tooie 
 - Shader path: Xenia SpirvShaderTranslator → Naga → WGSL. All shaders seen
   during loading compile in Chromium WebGPU (SwiftShader).
 
+## Loading time, memory and big-title limits (2026-12-28)
+Measured with original synthetic titles (`tests/support/synthetic-title.mjs`,
+no game data) on a desktop: Node, and headless Chromium through the page's ISO
+launch path. No retail game and no phone was used for these numbers.
+
+| What | Before | Now |
+| --- | --- | --- |
+| Reading a file from the disc | every part not read yet restarted the whole boot; a 110 MiB file: 129 restarts, then failure | one boot; 110 MiB in about 0.5 s |
+| Fragmented STFS file, 2000 blocks | 7997 file requests | 826 (contiguous files: 1) |
+| Allocate and free 4 MiB, 150 times | +577 MiB, never returned | +0 |
+| Reserve 384 MiB, use none of it | +363 MiB | +0 (pages are backed on first write) |
+| 64 KiB-page allocations, each freed | address space gone after 64 | no limit reached |
+| Guest threads created over a run | hang after 31 | 100 of 100 (64 at once) |
+| Loop in a thread's own start routine | interpreted for ever: 10.0 s | compiled: 0.31 s |
+| LZX executables | refused above 256 KiB | 32 MiB image boots |
+| Executable image / kernel imports | 256 page groups / 256 | 4096 / 2048 |
+| WebGPU textures | kept for ever | freed at 384/768 MiB (phones 128/256) |
+| Second launch, core download | 4 MB again | revalidated, not downloaded |
+
+- Disc reads now suspend the guest thread (Asyncify) until the bytes arrive
+  (`GuestFiberHostIoWait`); an older deployed core falls back to restarts.
+- A run ended by a trap left its translation in the cache, where the next
+  title could run it: `ResetTranslationCache` now detaches such entries.
+- Tests: `test-guest-memory-release`, `test-gpu-texture-memory-limit`,
+  `test-stfs-streaming-source`, `test-synthetic-title-boot`.
+- Native app: shares the core changes and has matching edits in `native/`.
+  Those files pass a compile check on Linux only; build in Xcode before use.
+- Not addressed: XMA audio, the native CPU speed (interpreter, about 11 MIPS),
+  and the cost of a guest call (about 0.15-0.3 us each).
+
 ## Fixed: Swap stall at ~58B instructions
 Root cause: the command processor ignored PM4 type-3 predication. D3D
 predicated tiling replays each frame's command buffer once per screen bin,

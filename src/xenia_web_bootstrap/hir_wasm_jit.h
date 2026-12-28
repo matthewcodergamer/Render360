@@ -81,6 +81,19 @@ uint32_t JitOsrFunction(xe::cpu::hir::HIRBuilder* builder, JitSlot* slot, bool h
 uint32_t JitSegmentOfBlock(xe::cpu::hir::HIRBuilder* builder,
                            const xe::cpu::hir::Block* block);
 
+// --- Guest calls made by compiled code (probe_backend.cpp) ---
+// Compiled function for a plain (non-tail) call to `address`; 0 when the call
+// needs the general path: not compiled, an import, the host stack nearly full.
+uint32_t JitCallTarget(uint32_t address);
+// Runs the tail call a function deferred to the caller that is running it
+// (TranslateNestedGuestAddress); true when none is pending.
+bool RunPendingGuestTails();
+extern uint32_t g_tail_frames_active;
+extern bool g_pending_tail_valid;
+// The first register `address` saves or restores when it is one of the
+// compiler's shared __savegprlr_N / __restgprlr_N entries, else 0.
+uint32_t JitSharedGprHelper(uint32_t address, bool* restores);
+
 // The cache entry owning `slot` is being destroyed.
 void JitReleaseSlot(JitSlot* slot);
 

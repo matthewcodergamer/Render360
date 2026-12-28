@@ -10,7 +10,10 @@
 // module that cannot be compiled synchronously is compiled asynchronously;
 // the function keeps running on the executor until r360_jit_install reports
 // it ready.
-const HELPERS=['state','spill_alloc','spill_pop','call','call_indirect','set_return','ld8','ld16','ld32','ld64','st8','st16','st32','st64','poll','clock','memset','atomic','set_rounding','call_extern','cvt_f2i','mulhi64','fail','call_addr','exec','ld128','st128'];
+const HELPERS=['state','spill_alloc','spill_pop','call','call_indirect','set_return','ld8','ld16','ld32','ld64','st8','st16','st32','st64','poll','clock','memset','atomic','set_rounding','call_extern','cvt_f2i','mulhi64','fail','call_addr','exec','ld128','st128','fma','save_gprs','rest_gprs'];
+
+// Helpers cores built before them neither export nor import.
+const NEWER=new Set(['fma','save_gprs','rest_gprs']);
 
 // (i32, i32, i32) -> i32 import "js"."c", re-exported as "c": turns the host
 // compile callback into a table-callable WebAssembly function.
@@ -32,7 +35,7 @@ export function installGuestJit(bootstrap,{mode=1,hotThreshold=2,onError=null}={
   const h={};
   for(const name of HELPERS){
     const fn=name==='state'?e.asyncify_get_state:e[`r360_jit_h_${name}`];
-    if(typeof fn!=='function')return null;
+    if(typeof fn!=='function'){if(NEWER.has(name))continue;return null;}
     h[name]=fn;
   }
   const imports={e:{memory:e.memory},h};

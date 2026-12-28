@@ -405,14 +405,12 @@ void PackFloatConstants(const Shader& shader, bool pixel, std::vector<uint32_t>&
 
 // The render targets the draw writes (host render targets path), as Xenia's
 // RenderTargetCache::Update selects them.
-WebGpuRenderTargetsKey RenderTargets(uint32_t normalized_color_mask, bool depth_enabled,
-                                     uint32_t height) {
+WebGpuRenderTargetsKey RenderTargets(uint32_t normalized_color_mask, bool depth_enabled) {
   const RegisterFile& regs = Regs();
   WebGpuRenderTargetsKey key{};
   auto surface = regs.Get<reg::RB_SURFACE_INFO>();
   key.surface_pitch = surface.surface_pitch;
   key.msaa_samples = uint32_t(surface.msaa_samples);
-  key.height = height;
   for (uint32_t i = 0; i < 4; ++i) {
     auto info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
     const bool used = (normalized_color_mask >> (i * 4)) & 0xF;
@@ -423,6 +421,111 @@ WebGpuRenderTargetsKey RenderTargets(uint32_t normalized_color_mask, bool depth_
   key.depth_base = depth_enabled ? depth.depth_base : 0xFFFFFFFFu;
   key.depth_format = depth_enabled ? uint32_t(depth.depth_format) : 0u;
   return key;
+}
+
+constexpr uint32_t kNoTarget = 0xFFFFFFFFu;
+
+// Whether the targets include all of the draw's.
+bool TargetsInclude(const WebGpuRenderTargetsKey& targets, const WebGpuRenderTargetsKey& draw) {
+  if (targets.surface_pitch != draw.surface_pitch || targets.msaa_samples != draw.msaa_samples) return false;
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (draw.color_base[i] != kNoTarget &&
+        (targets.color_base[i] != draw.color_base[i] || targets.color_format[i] != draw.color_format[i])) {
+      return false;
+    }
+  }
+  return draw.depth_base == kNoTarget ||
+         (targets.depth_base == draw.depth_base && targets.depth_format == draw.depth_format);
+}
+
+// The first pixel row that is not in EDRAM, or belongs to another of the
+// targets (Xenia RenderTargetCache::Update: a target ends where the next one
+// begins).
+uint32_t TargetRows(const WebGpuRenderTargetsKey& targets) {
+  constexpr uint32_t kMaxRows = 2560;  // Xenia's largest render target height
+  struct Used { uint32_t base; bool is_64bpp; } used[5];
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (targets.color_base[i] == kNoTarget) continue;
+    used[count++] = {targets.color_base[i], xenos::IsColorRenderTargetFormat64bpp(
+                                                xenos::ColorRenderTargetFormat(targets.color_format[i]))};
+  }
+  if (targets.depth_base != kNoTarget) used[count++] = {targets.depth_base, false};
+  const uint32_t tile_height = targets.msaa_samples >= uint32_t(xenos::MsaaSamples::k2X)
+                                   ? xenos::kEdramTileHeightSamples / 2 : xenos::kEdramTileHeightSamples;
+  uint32_t rows = kMaxRows;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t room = xenos::kEdramTileCount;
+    for (uint32_t j = 0; j < count; ++j) {
+      const uint32_t distance = (used[j].base - used[i].base) & (xenos::kEdramTileCount - 1);
+      if (distance) room = std::min(room, distance);
+    }
+    const uint32_t pitch_tiles = std::max(
+        1u, xenos::GetSurfacePitchTiles(targets.surface_pitch, xenos::MsaaSamples(targets.msaa_samples),
+                                        used[i].is_64bpp));
+    rows = std::min(rows, (room + pitch_tiles - 1) / pitch_tiles * tile_height);
+  }
+  return std::max(rows, tile_height);
+}
+
+WebGpuRenderTargetsKey g_bound_targets{};
+bool g_targets_bound = false;
+// Target sets with both color and depth bound lately, newest first.
+std::vector<WebGpuRenderTargetsKey> g_recent_targets;
+// Host target height per surface pitch and MSAA mode, only growing: all of a
+// pass's targets are of one size, and a depth target cannot be regrown with
+// its contents.
+std::unordered_map<uint32_t, uint32_t> g_target_heights;
+
+// Binds the render targets of a draw that reaches down to `bottom`, and
+// returns those bound. Draws using some of the bound targets keep them all:
+// games switch depth testing on and off within a scene, and every new set
+// ends the render pass.
+const WebGpuRenderTargetsKey& BindTargets(const WebGpuRenderTargetsKey& draw, uint32_t bottom) {
+  WebGpuRenderTargetsKey targets = draw;
+  // Not when the draw reaches EDRAM that is another target's in the set.
+  bottom = std::min(bottom, TargetRows(draw));
+  auto fits = [&](const WebGpuRenderTargetsKey& set) {
+    return TargetsInclude(set, draw) && bottom <= TargetRows(set);
+  };
+  if (g_targets_bound && fits(g_bound_targets)) {
+    targets = g_bound_targets;
+  } else {
+    // A set used lately, if the registers still point at its other targets.
+    const WebGpuRenderTargetsKey registers = RenderTargets(0xFFFF, true);
+    for (const WebGpuRenderTargetsKey& recent : g_recent_targets) {
+      if (!fits(recent) || !TargetsInclude(registers, recent)) continue;
+      targets = recent;
+      break;
+    }
+  }
+  uint32_t& height = g_target_heights[draw.surface_pitch << 2 | draw.msaa_samples];
+  if (bottom > height) {
+    // Common heights, so that slightly different scissors do not regrow it.
+    height = bottom;
+    for (uint32_t common : {256u, 480u, 512u, 576u, 640u, 720u, 768u, 1024u, 1080u, 1440u, 2048u, 2560u}) {
+      if (common >= bottom) { height = common; break; }
+    }
+  }
+  targets.height = height;
+  if (!g_targets_bound || std::memcmp(&targets, &g_bound_targets, sizeof(targets)) != 0) {
+    uint32_t* w = GpuStream().Begin(kGpuStreamRenderTargets, sizeof(targets) / 4);
+    std::memcpy(w, &targets, sizeof(targets));
+    g_bound_targets = targets;
+    g_targets_bound = true;
+    targets.height = 0;
+    bool color = false;
+    for (uint32_t base : targets.color_base) color |= base != kNoTarget;
+    if (color && targets.depth_base != kNoTarget) {
+      auto known = std::find_if(g_recent_targets.begin(), g_recent_targets.end(), [&](const auto& t) {
+        return !std::memcmp(&t, &targets, sizeof(targets));
+      });
+      if (known != g_recent_targets.end()) g_recent_targets.erase(known);
+      else if (g_recent_targets.size() >= 8) g_recent_targets.pop_back();
+      g_recent_targets.insert(g_recent_targets.begin(), targets);
+    }
+  }
+  return g_bound_targets;
 }
 
 // Xenia's resolve copy shaders, sent once as load shaders 64 + index.
@@ -550,9 +653,6 @@ void Resolve() {
 constexpr uint32_t kConstantBlocks = 5;
 std::vector<uint32_t> g_last_constants[kConstantBlocks];
 
-WebGpuRenderTargetsKey g_bound_targets{};
-bool g_targets_bound = false;
-
 }  // namespace
 
 bool WebGpuBackendEnabled() { return g_mode != 0; }
@@ -566,6 +666,7 @@ void WebGpuSwap(const uint32_t* fetch_constant) {
   w[6] = texture;
   w[7] = swizzle;
   WebGpuTexturesEndFrame();
+  GpuSharedMemory().EndFrame();
 }
 
 bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
@@ -656,13 +757,8 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t mask = (color_mask >> (i * 4)) & 0xF;
     if (!mask) continue;
-    auto info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
-    description.color_formats[i] = uint32_t(info.color_format) + 1u;
     description.color_write_masks |= mask << (i * 4);
     description.blend_control[i] = regs[reg::RB_BLENDCONTROL::rt_register_indices[i]] & 0x1FFF1FFFu;
-  }
-  if (depth_used) {
-    description.depth_format = uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format) + 1u;
   }
   description.msaa_samples = uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples);
 
@@ -671,25 +767,23 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   // NDC transform is D3D12CommandProcessor's (origin_bottom_left).
   auto surface = regs.Get<reg::RB_SURFACE_INFO>();
   const uint32_t pitch = std::max<uint32_t>(surface.surface_pitch, 1u);
-  constexpr uint32_t kMaxHeight = 2560;
-  draw_util::ViewportInfo viewport_info;
-  draw_util::GetHostViewportInfo(regs, 1, 1, true, pitch, kMaxHeight, false, depth_control,
-                                 false, false, pixel_shader && pixel_shader->writes_depth(),
-                                 viewport_info);
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor);
-  const uint32_t height = std::min<uint32_t>(
-      kMaxHeight, std::max(scissor.offset[1] + scissor.extent[1],
-                           viewport_info.xy_offset[1] + viewport_info.xy_extent[1]));
 
-  // Render targets: a new set ends the current render pass.
-  const WebGpuRenderTargetsKey targets = RenderTargets(color_mask, depth_used, height);
-  if (!g_targets_bound || std::memcmp(&targets, &g_bound_targets, sizeof(targets)) != 0) {
-    uint32_t* w = GpuStream().Begin(kGpuStreamRenderTargets, sizeof(targets) / 4);
-    std::memcpy(w, &targets, sizeof(targets));
-    g_bound_targets = targets;
-    g_targets_bound = true;
+  // Render targets: a new set ends the current render pass. The pipeline has
+  // the formats of all of them.
+  const WebGpuRenderTargetsKey& targets =
+      BindTargets(RenderTargets(color_mask, depth_used), scissor.offset[1] + scissor.extent[1]);
+  for (uint32_t i = 0; i < 4; ++i) {
+    description.color_formats[i] = targets.color_base[i] != kNoTarget ? targets.color_format[i] + 1u : 0u;
   }
+  description.depth_format = targets.depth_base != kNoTarget ? targets.depth_format + 1u : 0u;
+
+  // Cropped to the targets: a viewport must not reach outside of them.
+  draw_util::ViewportInfo viewport_info;
+  draw_util::GetHostViewportInfo(regs, 1, 1, true, pitch, targets.height, false, depth_control,
+                                 false, false, pixel_shader && pixel_shader->writes_depth(),
+                                 viewport_info);
 
   // Vertex data the shader fetches from shared memory.
   for (const auto& binding : vertex_shader->vertex_bindings()) {
@@ -875,6 +969,8 @@ uint32_t r360_gpu_set_mode(uint32_t mode) {
   // again.
   rx::g_mode = mode;
   rx::g_targets_bound = false;
+  rx::g_recent_targets.clear();
+  rx::g_target_heights.clear();
   for (auto& block : rx::g_last_constants) block.clear();
   rx::ShaderIds().clear();
   rx::g_pipelines.clear();

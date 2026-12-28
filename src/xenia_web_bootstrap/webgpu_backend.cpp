@@ -31,6 +31,8 @@ uint32_t PageVirtual(uint32_t page) {
 
 void WebGpuSharedMemory::ClearCache() {
   valid_generation_.assign(kPageCount, 0u);
+  used_frame_.assign(kPageCount, 0u);
+  written_frame_.assign(kPageCount, 0u);
 }
 
 bool WebGpuSharedMemory::PageValid(uint32_t page) const {
@@ -43,11 +45,11 @@ void WebGpuSharedMemory::MarkValid(uint32_t page) {
   valid_generation_[page] = SparseGuestGpuWatch(PageVirtual(page));
 }
 
-void WebGpuSharedMemory::Upload(uint32_t page_first, uint32_t page_count) {
+void WebGpuSharedMemory::Upload(uint32_t page_first, uint32_t page_count, bool early) {
   constexpr uint32_t kPageBytes = 1u << kPageSizeLog2;
   const uint32_t length = page_count * kPageBytes;
   uint32_t* payload = GpuStream().Begin(kGpuStreamUpload, 2 + length / 4);
-  payload[0] = page_first * kPageBytes;
+  payload[0] = (page_first * kPageBytes) | (early ? kGpuStreamEarlyUpload : 0u);
   payload[1] = length;
   uint8_t* bytes = reinterpret_cast<uint8_t*>(payload + 2);
   for (uint32_t i = 0; i < page_count; ++i) {
@@ -59,6 +61,7 @@ void WebGpuSharedMemory::Upload(uint32_t page_first, uint32_t page_count) {
       std::memset(bytes + i * kPageBytes, 0, kPageBytes);
     }
     MarkValid(page_first + i);
+    if (!early) written_frame_[page_first + i] = frame_;
   }
   uploaded_bytes_ += length;
   ++upload_ranges_;
@@ -74,17 +77,20 @@ bool WebGpuSharedMemory::RequestRange(uint32_t start, uint32_t length) {
   // Contiguous runs of pages not valid on the GPU, as Xenia's
   // SharedMemory::RequestRange builds its upload_ranges_.
   uint32_t run_start = UINT32_MAX;
+  bool run_early = false;
   for (uint32_t page = page_first; page <= page_last; ++page) {
-    if (!PageValid(page)) {
-      if (run_start == UINT32_MAX) run_start = page;
-      continue;
-    }
-    if (run_start != UINT32_MAX) {
-      Upload(run_start, page - run_start);
+    const bool valid = PageValid(page), early = used_frame_[page] != frame_;
+    used_frame_[page] = frame_;
+    if (run_start != UINT32_MAX && (valid || early != run_early)) {
+      Upload(run_start, page - run_start, run_early);
       run_start = UINT32_MAX;
     }
+    if (!valid && run_start == UINT32_MAX) {
+      run_start = page;
+      run_early = early;
+    }
   }
-  if (run_start != UINT32_MAX) Upload(run_start, page_last + 1 - run_start);
+  if (run_start != UINT32_MAX) Upload(run_start, page_last + 1 - run_start, run_early);
   return true;
 }
 
@@ -94,7 +100,19 @@ void WebGpuSharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
   length = std::min(length, kBufferSize - start);
   const uint32_t page_first = start >> kPageSizeLog2;
   const uint32_t page_last = (start + length - 1) >> kPageSizeLog2;
-  for (uint32_t page = page_first; page <= page_last; ++page) MarkValid(page);
+  for (uint32_t page = page_first; page <= page_last; ++page) {
+    MarkValid(page);
+    used_frame_[page] = written_frame_[page] = frame_;
+  }
+}
+
+bool WebGpuSharedMemory::WrittenThisFrame(uint32_t start, uint32_t length) const {
+  if (!length || start >= kBufferSize || written_frame_.empty()) return false;
+  const uint32_t page_last = (start + std::min(length, kBufferSize - start) - 1) >> kPageSizeLog2;
+  for (uint32_t page = start >> kPageSizeLog2; page <= page_last; ++page) {
+    if (written_frame_[page] == frame_) return true;
+  }
+  return false;
 }
 
 WebGpuSharedMemory& GpuSharedMemory() {

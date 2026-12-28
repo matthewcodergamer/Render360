@@ -41,9 +41,31 @@ program.push({name:'lvsr',asm:'lvsr v3, 0, 4',vec:true,lvs:true});
 for(const lane of [0,1,2,3])program.push({name:`vspltw${lane}`,asm:`vspltw v3, v4, ${lane}`,vec:true});
 for(const lane of [0,5,15])program.push({name:`vspltb${lane}`,asm:`vspltb v3, v4, ${lane}`,vec:true});
 
+// Floating point: operands f4, f6, f5 (A x C + B), mostly singles as games
+// have them, with true doubles, rounding ties, denormals, infinities, NaNs.
+const float=(asm,o={})=>program.push({name:o.name||asm.split(' ')[0],asm,vec:true,float:true,native:true,...o});
+for(const op of ['fmadd','fmadds','fmsub','fmsubs','fnmadd','fnmadds','fnmsub','fnmsubs'])float(`${op} 3, 4, 6, 5`);
+for(const op of ['fadds','fsubs','fmuls','fdivs'])float(op==='fmuls'?`${op} 3, 4, 6`:`${op} 3, 4, 5`);
+for(const op of ['fsqrt','fsqrts','fres','frsqrte','frsp','fneg','fabs'])float(`${op} 3, 4`);
+float('fsel 3, 4, 6, 5');
+for(const op of ['vmaddfp','vnmsubfp'])float(`${op} v3, v4, v6, v5`);
+for(const op of ['vmaxfp','vminfp','vcmpeqfp','vcmpgefp','vcmpgtfp'])float(`${op} v3, v4, v5`);
+for(const op of ['vrefp','vrsqrtefp','vrfin','vrfiz','vrfip','vrfim'])float(`${op} v3, v4`);
+for(const op of ['vcfsx','vcfux'])for(const scale of [0,8])float(`${op} v3, v4, ${scale}`);
+for(const op of ['vupkhsb','vupklsb','vupkhsh','vupklsh'])float(`${op} v3, v4`);
+float('vcmpeqfp. v3, v4, v4\n  mfcr 3',{name:'vcmpeqfp.'});
+// Xbox 360 instructions the assembler does not know: VD 3, VA 4, VB 5.
+const vmx128=(word,a=4,b=5)=>`.long 0x${(word|3<<21|a<<16|b<<11).toString(16)}`;
+float(vmx128(0x14000090),{name:'vmulfp128'});
+float(vmx128(0x14000190),{name:'vmsum3fp128'});
+float(vmx128(0x140001d0),{name:'vmsum4fp128'});
+for(const [type,name] of [[0,'d3dcolor'],[1,'short2'],[3,'float16_2'],[4,'short4'],[5,'float16_4']]){
+  float(vmx128(0x180007f0,type<<2),{name:`vupkd3d128 ${name}`});
+}
+
 const work=fs.mkdtempSync(path.join(os.tmpdir(),'r360-jit-diff-'));
 const source=path.join(work,'diff.s');
-fs.writeFileSync(source,program.map((p,i)=>`t${i}:\n  ${p.asm}\n  blr\n`).join(''));
+fs.writeFileSync(source,program.map((p,i)=>`t${i}:\n  ${p.asm}\n  blr\n  .balign 16\n`).join(''));
 const obj=path.join(work,'diff.o'),bin=path.join(work,'diff.bin');
 execFileSync('powerpc64-linux-gnu-as',['-a32','-be','-mregnames','-mpower7','-maltivec','-mvsx','-R','-o',obj,source]);
 execFileSync('powerpc64-linux-gnu-ld',['-melf32ppc','-EB','-nostdlib','--oformat=binary',`-Ttext=0x${BASE.toString(16)}`,`-e0x${BASE.toString(16)}`,'-o',bin,obj]);
@@ -78,11 +100,12 @@ function run(e,index,inputs,lvs){
   e.r360_ppc_probe_set_execute_on_translate(1);
   e.r360_ppc_probe_set_initial_lr(0xBCBCBCBCn);
   for(const [reg,val] of inputs)e.r360_ppc_probe_set_initial_register(cstr(0,reg),cstr(64,val));
-  const hir=e.r360_ppc_probe_translate_scanned_at(BASE+index*8)>>>0;
+  const hir=e.r360_ppc_probe_translate_scanned_at(BASE+index*16)>>>0;
   if(!hir||(e.r360_ppc_probe_correctness_status()>>>0)!==3)return 'did-not-return';
   const out=[];
-  for(const reg of ['r3','v3']){
-    e.r360_ppc_probe_compare_register(cstr(0,reg),cstr(64,reg[0]==='v'?'[0,0,0,0]':'0'));
+  for(const reg of ['r3','v3','f3']){
+    // Any value it differs from: the text is of the value it has.
+    if(!(e.r360_ppc_probe_compare_register(cstr(0,reg),cstr(64,reg[0]==='v'?'[0,0,0,0]':'0x0'))===0)){out.push(`${reg}=0`);continue;}
     const p=e.r360_ppc_probe_register_actual()>>>0;const m=new Uint8Array(e.memory.buffer);let s='';
     for(let i=p;m[i];i++)s+=String.fromCharCode(m[i]);
     out.push(`${reg}=${s}`);
@@ -90,6 +113,21 @@ function run(e,index,inputs,lvs){
   return out.join(' ');
 }
 
+const view=new DataView(new ArrayBuffer(8));
+const doubleHex=d=>{view.setFloat64(0,d);return `0x${hex(view.getUint32(0))}${hex(view.getUint32(4))}`;};
+const DOUBLES=[0,-0,1,-1,1+2**-23,1-2**-24,2**-24,2**-53,2**-149,2**-1074,3.5,2**127,1e300,Infinity,-Infinity,NaN];
+const single=()=>{view.setUint32(0,word());return view.getFloat32(0);};
+// Singles of close exponents (their products and sums round), true doubles, special values.
+function double(){
+  const k=rand32()%16;
+  if(k<2)return DOUBLES[rand32()%DOUBLES.length];
+  if(k<4)return single();
+  const near=(1+(rand32()&0x7FFFFF)/2**23)*2**(rand32()%32-16)*(rand32()&1?-1:1);
+  return k<12?near:near+near*(rand32()/2**52);
+}
+// NaN results are equal whatever their payload.
+const nan32=t=>{const v=parseInt(t,16)>>>0;return (v&0x7FFFFFFF)>0x7F800000?'nan':hex(v);};
+const sameNaN=t=>t.replace(/f3=([7F]F[F8-9A-E][0-9A-F]{13})/,(m,v)=>/^.F[F8]0{13}$/.test(v)&&v[2]==='0'?m:'f3=nan').replace(/v3=\[(.*?)\]/,(m,v)=>`v3=[${v.split(', ').map(nan32).join(', ')}]`);
 let checked=0;const failures=[];
 for(let i=0;i<program.length;i++){
   const p=program[i];
@@ -97,15 +135,16 @@ for(let i=0;i<program.length;i++){
     const vec=()=>`[${[word(),word(),word(),word()].map(hex).join(', ')}]`;
     const inputs=p.vec?[['v4',vec()],['v5',vec()],['v6',vec()],['r4',String(rand32()&0xFFFF)]]
                       :[['r4',`0x${hex(word())}`],['r5',`0x${hex(word())}`]];
+    if(p.float){for(const r of ['f4','f5','f6'])inputs.push([r,doubleHex(double())]);if(rand32()&1)for(const k of [0,1,2])inputs[k][1]=`[${[0,1,2,3].map(()=>{view.setFloat32(0,double());return hex(view.getUint32(0));}).join(', ')}]`;}
     if(p.lvs)inputs.push(['r4',String(rand32()&0xFFFF)]);
-    const a=run(interp,i,inputs,p.lvs);
+    const same=p.float?sameNaN:t=>t,a=same(run(interp,i,inputs,p.lvs));
     const genericBefore=jit.r360_jit_stat?jit.r360_jit_stat(7)>>>0:0;
-    const b=run(jit,i,inputs,p.lvs);
+    const b=same(run(jit,i,inputs,p.lvs));
     const genericAfter=jit.r360_jit_stat?jit.r360_jit_stat(7)>>>0:genericBefore;
     checked++;
-    if(process.env.SHOW&&n===0&&i<3)console.log(p.name,JSON.stringify(inputs),'->',a,'|',b);
+    if(process.env.SHOW&&n<Number(process.env.SHOW))console.log(p.name,JSON.stringify(inputs),'->',a,'|',b);
     if(a!==b){failures.push(`${p.name} ${JSON.stringify(inputs)}\n    executor: ${a}\n    jit:      ${b}`);break;}
-    if((p.name==='vctsxs'||p.name==='vctuxs')&&genericAfter>genericBefore){
+    if((p.native||p.name==='vctsxs'||p.name==='vctuxs')&&genericAfter>genericBefore){
       failures.push(`${p.name} used ${genericAfter-genericBefore} generic kHExec lowering(s); expected native SIMD`);
       break;
     }

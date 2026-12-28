@@ -127,6 +127,7 @@ struct Backing {
   // page_count matters.
   std::vector<uint8_t*> granules;
   std::vector<uint8_t> references;  // virtual aliases of each page
+  std::vector<uint32_t> first_alias;  // of each page: virtual page + 1, 0 none
   std::vector<BackingView> views;
   uint32_t mapped_pages = 0;        // page-table entries pointing here
   uint32_t page_count = 0;          // 0: the id is free for reuse
@@ -138,7 +139,8 @@ struct Backing {
   std::vector<uint32_t> gpu_generation;
 };
 // Bit 31 of a backing page's alias word arms the GPU write watch. Generated
-// code takes the helper path for any store to a page whose word is non-zero,
+// code takes the helper path for any store to a page whose word is non-zero
+// (RefreshFastPage),
 // so a watched page costs one slow store, as a Xenia write-watch fault does.
 constexpr uint32_t kGpuWatchBit = 0x80000000u;
 // Bit 30: the page has never been written (demand-zero). It also sends the
@@ -155,6 +157,7 @@ struct PageEntry {
   uint32_t backing_id = 0;
   uint32_t backing_page = 0;
   uint32_t protection = 0;
+  uint32_t next_alias = 0;  // next virtual page of the backing page, + 1
 };
 
 // Two-level page table over the 32-bit guest address space: 1024 directory
@@ -174,13 +177,15 @@ uint32_t g_committed_granules = 0;  // host memory in use by guest pages
 // same guest page had, so a GPU copy of the old page is not taken as valid.
 uint32_t g_gpu_generation_seed = 1;
 std::array<PageEntry*, kDirectoryEntries> g_page_directory{};
-// Generated guest code (hir_wasm_jit.cpp) walks this table inline. The
+// What generated guest code (hir_wasm_jit.cpp) looks up inline for every load
+// and store: per virtual page, what to add to an address on it to get the host
+// address, or 0 when the helper must do the access (unmapped, protected, an
+// MMIO page; for stores also watched, executable or never written pages). The
 // native build has no wasm JIT and 64-bit host pointers.
 #if !defined(R360_NATIVE)
-static_assert(sizeof(PageEntry) == 20 && offsetof(PageEntry, host) == 0 &&
-                  offsetof(PageEntry, executable_aliases) == 4 &&
-                  offsetof(PageEntry, protection) == 16,
-              "guest JIT inline page walk layout");
+constexpr uint32_t kGuestPages = 1u << (32u - kPageShift);
+uint32_t g_load_bias[kGuestPages];
+uint32_t g_store_bias[kGuestPages];
 #endif
 uint32_t g_mapped_pages = 0;
 // Executable virtual pages aliasing each physical sparse backing page. Guest
@@ -255,14 +260,55 @@ PageEntry* EnsurePageSlot(uint32_t page) {
   return &table[page & (kTableEntries - 1u)];
 }
 
+#if !defined(R360_NATIVE)
+void RefreshFastPage(uint32_t page) {
+  const PageEntry* entry = LookupPage(page);
+  // Xenos registers: helpers see 32-bit accesses to 0x7FC80000-0x7FC8FFFF.
+  if (!entry || (page >> 4) == 0x7FC8u) {
+    g_load_bias[page] = g_store_bias[page] = 0;
+    return;
+  }
+  const uint32_t bias = uint32_t(reinterpret_cast<uintptr_t>(entry->host)) - (page << kPageShift);
+  g_load_bias[page] = entry->protection & kGuestRead ? bias : 0u;
+  g_store_bias[page] = (entry->protection & kGuestWrite) && !*entry->executable_aliases ? bias : 0u;
+}
+// After a change to a backing page's host memory or alias word.
+void RefreshAliases(uint32_t backing_id, uint32_t backing_page) {
+  const Backing* backing = GetBacking(backing_id);
+  if (!backing) return;
+  for (uint32_t next = backing->first_alias[backing_page]; next;) {
+    RefreshFastPage(next - 1u);
+    next = LookupPage(next - 1u)->next_alias;
+  }
+}
+void LinkAlias(Backing& backing, PageEntry& entry, uint32_t page) {
+  entry.next_alias = backing.first_alias[entry.backing_page];
+  backing.first_alias[entry.backing_page] = page + 1u;
+}
+void UnlinkAlias(const PageEntry& entry, uint32_t page) {
+  Backing* backing = GetBacking(entry.backing_id);
+  if (!backing) return;
+  uint32_t* link = &backing->first_alias[entry.backing_page];
+  while (*link && *link != page + 1u) link = &LookupPage(*link - 1u)->next_alias;
+  if (*link) *link = entry.next_alias;
+}
+#else
+void RefreshFastPage(uint32_t) {}
+void RefreshAliases(uint32_t, uint32_t) {}
+void LinkAlias(Backing&, PageEntry&, uint32_t) {}
+void UnlinkAlias(const PageEntry&, uint32_t) {}
+#endif
+
 void AddExecutableAlias(const PageEntry& entry, uint32_t virtual_page) {
   ++*entry.executable_aliases;  // count in bits 0..30
+  RefreshAliases(entry.backing_id, entry.backing_page);
   g_executable_aliases[std::make_pair(entry.backing_id, entry.backing_page)]
       .insert(virtual_page);
 }
 
 void RemoveExecutableAlias(const PageEntry& entry, uint32_t virtual_page) {
   if (*entry.executable_aliases & kAliasCountMask) --*entry.executable_aliases;
+  RefreshAliases(entry.backing_id, entry.backing_page);
   auto it = g_executable_aliases.find(
       std::make_pair(entry.backing_id, entry.backing_page));
   if (it == g_executable_aliases.end()) return;
@@ -272,6 +318,7 @@ void RemoveExecutableAlias(const PageEntry& entry, uint32_t virtual_page) {
 
 void GpuWatchHit(const PageEntry& entry) {
   *entry.executable_aliases &= ~kGpuWatchBit;
+  RefreshAliases(entry.backing_id, entry.backing_page);
   if (Backing* backing = GetBacking(entry.backing_id)) {
     uint32_t& generation = backing->gpu_generation[entry.backing_page];
     if (++generation == 0) generation = 1;
@@ -328,6 +375,7 @@ bool CommitPage(const PageEntry& entry) {
     backing->executable_aliases[page] &= ~kDemandZeroBit;
   }
   RepointAliases(backing_id, *backing, first, count, memory);
+  for (uint32_t page = first; page < first + count; ++page) RefreshAliases(backing_id, page);
   return true;
 }
 
@@ -342,6 +390,7 @@ void DiscardGranule(uint32_t backing_id, Backing& backing, uint32_t granule) {
     backing.executable_aliases[page] |= kDemandZeroBit;
   }
   RepointAliases(backing_id, backing, first, count, nullptr);
+  for (uint32_t page = first; page < first + count; ++page) RefreshAliases(backing_id, page);
   std::free(memory);
   memory = nullptr;
   --g_committed_granules;
@@ -413,7 +462,10 @@ bool ValidateSpan(uint32_t address, uint32_t size, uint32_t protection,
 uint32_t SparseGuestGpuWatch(uint32_t virtual_address) {
   const PageEntry* entry = LookupPage(virtual_address >> kPageShift);
   if (!entry) return 0;
-  *entry->executable_aliases |= kGpuWatchBit;
+  if (!(*entry->executable_aliases & kGpuWatchBit)) {
+    *entry->executable_aliases |= kGpuWatchBit;
+    RefreshAliases(entry->backing_id, entry->backing_page);
+  }
   const Backing* backing = GetBacking(entry->backing_id);
   return backing ? backing->gpu_generation[entry->backing_page] : 0u;
 }
@@ -452,7 +504,14 @@ uint32_t GetWasmBackendExecutableContentGeneration(uint32_t address) {
 
 void ResetSparseGuestMemory() {
   ++g_executable_content_epoch;
-  for (PageEntry*& table : g_page_directory) {
+  for (uint32_t slot = 0; slot < kDirectoryEntries; ++slot) {
+    PageEntry*& table = g_page_directory[slot];
+#if !defined(R360_NATIVE)
+    if (table) {
+      std::memset(&g_load_bias[slot << kTableBits], 0, kTableEntries * sizeof(uint32_t));
+      std::memset(&g_store_bias[slot << kTableBits], 0, kTableEntries * sizeof(uint32_t));
+    }
+#endif
     delete[] table;
     table = nullptr;
   }
@@ -484,6 +543,7 @@ uint32_t AllocateSparseGuestBacking(uint32_t page_count) {
   }
   Backing backing;
   backing.page_count = page_count;
+  backing.first_alias.assign(page_count, 0u);
 #if defined(R360_FLAT_GUEST_MEMORY)
   if (!g_flat_base && !CreateFlatGuestMemory()) {
     Fault(0, kFaultInvalidArgument);
@@ -546,6 +606,8 @@ bool MapSparseGuestMemory(uint32_t virtual_address, uint32_t page_count,
     entry->backing_id = backing_id;
     entry->backing_page = backing_page;
     entry->protection = protection;
+    LinkAlias(*backing, *entry, first_page + i);
+    RefreshFastPage(first_page + i);
     ++g_mapped_pages;
     if (protection & kGuestExecute) AddExecutableAlias(*entry, first_page + i);
   }
@@ -577,6 +639,7 @@ bool ProtectSparseGuestMemory(uint32_t virtual_address, uint32_t page_count,
       else RemoveExecutableAlias(entry, first_page + i);
     }
     entry.protection = protection;
+    RefreshFastPage(first_page + i);
     if (was_executable != now_executable) {
       InvalidateWasmBackendExecutableRange((first_page + i) << kPageShift,
                                            kPageSize);
@@ -620,11 +683,13 @@ bool UnmapSparseGuestMemory(uint32_t virtual_address, uint32_t page_count) {
     // (the next allocation there must read zeros).
     if (((first_page + i) << kPageShift) < 0xA0000000u) ZeroFlatPages((first_page + i) << kPageShift, 1);
 #endif
+    UnlinkAlias(entry, first_page + i);
 #if defined(R360_FLAT_GUEST_MEMORY)
     entry = PageEntry{};
 #else
     const uint32_t backing_id = entry.backing_id, backing_page = entry.backing_page;
     entry = PageEntry{};
+    RefreshFastPage(first_page + i);
     ReleaseBackingPage(backing_id, backing_page);
 #endif
     --g_mapped_pages;
@@ -971,17 +1036,16 @@ void r360_wasm_backend_mark_executable_content_changed_range(uint32_t address,
 }
 
 namespace render360::xenia_web {
-// Address of the two-level guest page directory (1024 PageEntry* slots, each
-// table 1024 x 20-byte entries: host, executable_aliases, backing id/page,
-// protection), for the guest JIT's inline loads and stores.
 #if defined(R360_FLAT_GUEST_MEMORY)
 uint8_t* SparseGuestFlatBase() { return g_flat_base; }
 #else
 uint8_t* SparseGuestFlatBase() { return nullptr; }
 #endif
-uint32_t SparseGuestPageDirectoryAddress() {
-  return uint32_t(reinterpret_cast<uintptr_t>(g_page_directory.data()));
-}
+#if !defined(R360_NATIVE)
+// The guest JIT's inline loads and stores (RefreshFastPage).
+uint32_t SparseGuestLoadBiasAddress() { return uint32_t(reinterpret_cast<uintptr_t>(g_load_bias)); }
+uint32_t SparseGuestStoreBiasAddress() { return uint32_t(reinterpret_cast<uintptr_t>(g_store_bias)); }
+#endif
 }  // namespace render360::xenia_web
 
 extern "C" uintptr_t r360_flat_guest_base() {

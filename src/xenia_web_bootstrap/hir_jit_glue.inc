@@ -114,6 +114,13 @@ uint32_t JitEntrySegmentAddress() { return uint32_t(reinterpret_cast<uintptr_t>(
 uint32_t JitReturnAddressSlot() {
   return uint32_t(reinterpret_cast<uintptr_t>(&g_next_guest_return_address));
 }
+// What the generated code's inline check of a returning bclr reads.
+uint32_t JitExecutionDepthAddress() { return uint32_t(reinterpret_cast<uintptr_t>(&g_execution_depth)); }
+uint32_t JitExpectedReturnsAddress() { return uint32_t(reinterpret_cast<uintptr_t>(g_expected_guest_returns.data())); }
+uint32_t JitExpectedReturnValidAddress() {
+  static_assert(sizeof(g_expected_guest_return_valid[0]) == 1, "flag is one byte");
+  return uint32_t(reinterpret_cast<uintptr_t>(g_expected_guest_return_valid.data()));
+}
 uint32_t JitReturnValidSlot() {
   static_assert(sizeof(g_next_guest_return_valid) == 1, "token is one byte");
   return uint32_t(reinterpret_cast<uintptr_t>(&g_next_guest_return_valid));
@@ -238,9 +245,53 @@ namespace rxj = render360::xenia_web;
 extern "C" {
 #define R360_JIT_HELPER(name) __attribute__((used, export_name("r360_jit_h_" #name)))
 
+// A plain call from compiled code to compiled code: in one frame, what
+// ResolveAddressCallWithNestedFailure, TranslateNestedGuestAddress,
+// ExecuteCachedTranslation, ExecuteHIRCorrectnessProbe and JitRun do for it.
+// 0 failed (recorded), 1 returned, 2 not such a call.
+static inline __attribute__((always_inline)) uint32_t JitFastCall(uint32_t target, uint32_t flags, uint32_t source) {
+  using namespace rxj;
+  const uint32_t depth = g_execution_depth;
+  if ((flags & xe::cpu::hir::CALL_TAIL) || depth - 1u >= kR360MaxGuestCallDepth - 1u) return 2;
+  const uint32_t function = JitCallTarget(target);
+  if (!function) return 2;
+  if (g_pending_nested_failure_valid) ClearPendingNestedFailure();
+  PrepareNestedGuestReturn(flags);
+  const uint32_t logical_depth = g_pending_logical_depth;
+  g_r360_stack_trace.last_call_r1 = g_active_context->r[1];
+  g_r360_stack_trace.last_call_source = source;
+  g_r360_stack_trace.last_call_target = target;
+  g_r360_stack_trace.last_call_depth = depth;
+  MaybeDeliverGuestInterrupts();  // may switch guest threads
+  ++g_tail_frames_active;
+  g_execution_depth = depth + 1;
+  g_logical_guest_depth[depth] = logical_depth;
+  g_pending_logical_depth_valid = false;
+  const uint32_t status = reinterpret_cast<uint32_t (*)(uint32_t)>(uintptr_t(function))(
+      uint32_t(reinterpret_cast<uintptr_t>(g_active_context)));
+  g_execution_depth = depth;
+  bool ok = status == kJitStatusReturned;
+  if (ok) {
+    if (g_pending_tail_valid) ok = RunPendingGuestTails();
+  } else if (status == kJitStatusFailed && g_jit_fail_kind) {
+    HIRCorrectnessResult failure;
+    failure.blocker_kind = g_jit_fail_kind;
+    failure.blocker_opcode = g_jit_fail_opcode;
+    failure.blocker_address = g_jit_fail_address;
+    RecordPendingNestedFailure(failure);
+  }
+  --g_tail_frames_active;
+  g_pending_tail_valid = false;
+  ClearNestedGuestReturn();
+  if (ok) return 1;
+  JitRecordFailure(kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
+  return 0;
+}
+
 R360_JIT_HELPER(call) uint32_t r360_jit_h_call(uint32_t symbol, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
   auto* function = reinterpret_cast<xe::cpu::Function*>(uintptr_t(symbol));
+  if (const uint32_t called = JitFastCall(function->address(), flags, source); called != 2) return called;
   if (rxj::ResolveFunctionCallWithNestedFailure(function, flags)) return 1;
   rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
   return 0;
@@ -248,12 +299,17 @@ R360_JIT_HELPER(call) uint32_t r360_jit_h_call(uint32_t symbol, uint32_t flags, 
 // CALL without a symbol: the executor's decoded direct-branch fallback.
 R360_JIT_HELPER(call_addr) uint32_t r360_jit_h_call_addr(uint32_t target, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
+  if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return called;
   if (rxj::g_address_resolver && rxj::ResolveAddressCallWithNestedFailure(target, flags)) return 1;
   rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
   return 0;
 }
 R360_JIT_HELPER(call_indirect) uint32_t r360_jit_h_call_indirect(uint32_t target, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
+  // A bclr that reaches here is not the return (checked inline).
+  if (!(flags & xe::cpu::hir::CALL_POSSIBLE_RETURN)) {
+    if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return called;
+  }
   bool reached_return = false, block_terminated = false;
   if (!rxj::ExecuteIndirect(uint64_t(target), flags, &reached_return, &block_terminated)) {
     rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL_INDIRECT, source);
@@ -273,6 +329,42 @@ R360_JIT_HELPER(call_extern) uint32_t r360_jit_h_call_extern(uint32_t symbol, ui
   }
   rxj::JitRecordFailure(rxj::kHIRBlockerUnsupportedOpcode, xe::cpu::hir::OPCODE_CALL_EXTERN, source);
   return 0;
+}
+// The compiler's shared __savegprlr_N / __restgprlr_N (JitSharedGprHelper),
+// called around almost every guest function: rN..r31 and the LR word (r12
+// when saving) are contiguous, ending at r1 - 4.
+R360_JIT_HELPER(save_gprs) void r360_jit_h_save_gprs(uint32_t first, uint32_t source) {
+  const auto& context = *rxj::g_active_context;
+  uint8_t area[18 * 8 + 4];
+  uint32_t at = 0;
+  for (uint32_t reg = first; reg <= 31u; ++reg, at += 8) {
+    const uint64_t value = __builtin_bswap64(uint64_t(context.r[reg]));
+    std::memcpy(area + at, &value, 8);
+  }
+  const uint32_t lr = __builtin_bswap32(uint32_t(context.r[12]));
+  std::memcpy(area + at, &lr, 4);
+  if (!rxj::WriteSparseGuestMemory(uint32_t(context.r[1]) - 8u - at, area, at + 4)) {
+    rxj::g_current_source_address = source;
+    rxj::JitRecordFailure(rxj::kHIRBlockerGuestMemory, xe::cpu::hir::OPCODE_STORE, source);
+  }
+}
+R360_JIT_HELPER(rest_gprs) void r360_jit_h_rest_gprs(uint32_t first, uint32_t source) {
+  auto& context = *rxj::g_active_context;
+  uint8_t area[18 * 8 + 4];
+  const uint32_t gprs = (32u - first) * 8u;
+  if (!rxj::ReadSparseGuestMemory(uint32_t(context.r[1]) - 8u - gprs, area, gprs + 4)) {
+    rxj::g_current_source_address = source;
+    rxj::JitRecordFailure(rxj::kHIRBlockerGuestMemory, xe::cpu::hir::OPCODE_LOAD, source);
+    return;
+  }
+  for (uint32_t reg = first; reg <= 31u; ++reg) {
+    uint64_t value;
+    std::memcpy(&value, area + (reg - first) * 8u, 8);
+    context.r[reg] = __builtin_bswap64(value);
+  }
+  uint32_t lr;
+  std::memcpy(&lr, area + gprs, 4);
+  context.lr = __builtin_bswap32(lr);
 }
 R360_JIT_HELPER(set_return) void r360_jit_h_set_return(uint64_t address) {
   rxj::g_next_guest_return_address = address;
@@ -355,6 +447,8 @@ R360_JIT_HELPER(cvt_f2i) uint64_t r360_jit_h_cvt_f2i(double x, uint32_t round_mo
   if (kind & 2u) x = x < 2147483647.0 ? x : 2147483647.0;
   return uint64_t(uint32_t(int32_t(cvt(x, -2147483648.0, 2147483647.0, INT32_MIN))));
 }
+// MUL_ADD_F64 whose product compiled code cannot form exactly (EmitMulAdd).
+R360_JIT_HELPER(fma) double r360_jit_h_fma(double a, double b, double c) { return std::fma(a, b, c); }
 R360_JIT_HELPER(mulhi64) uint64_t r360_jit_h_mulhi64(uint64_t a, uint64_t b, uint32_t is_unsigned) {
   return is_unsigned ? uint64_t((unsigned __int128)a * (unsigned __int128)b >> 64)
                      : uint64_t(((__int128)int64_t(a) * (__int128)int64_t(b)) >> 64);

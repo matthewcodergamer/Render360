@@ -169,6 +169,7 @@ function slicePressAndFrames(x){
   }
   const m=x.r360_hir_total_instructions_millions?.()>>>0;
   sliceGpuCapture(x,m);
+  if(Number(process.env.R360_JITPROF)>1&&m>=Number(process.env.R360_JITPROF)&&!runArgs.jitProfiled){runArgs.jitProfiled=true;x.r360_jit_profile?.(1);}
   if(runArgs.cpuProfile){
     const p=runArgs.cpuProfile;
     if(!p.session&&m>=p.from){
@@ -355,7 +356,8 @@ async function main(){
   const {installGuestJit}=await import(rel('render360-guest-jit.mjs'));
   const jit=args.jit===0?null:installGuestJit(bootstrap,{mode:args.jit||1,hotThreshold:Number(process.env.R360_JIT_HOT||2),onError:(err)=>{if(!globalThis.__r360JitErrShown){globalThis.__r360JitErrShown=1;console.error('JIT module error:',err.message);}}});
   globalThis.__r360Jit=jit;
-  if(process.env.R360_JITPROF)bootstrap.exports.r360_jit_profile?.(1);
+  // R360_JITPROF=N: counts what compiled code hands to the interpreter from N million instructions on.
+  if(process.env.R360_JITPROF&&!(Number(process.env.R360_JITPROF)>1))bootstrap.exports.r360_jit_profile?.(1);
   if(process.env.R360_DIAG){bootstrap.exports.r360_jit_diag?.(1);}
   if(process.env.R360_JIT_REJECT_TAIL)bootstrap.exports.r360_jit_set_reject_tail?.(1);
   if(process.env.R360_JIT_LOG_SEQ){const [b,e]=process.env.R360_JIT_LOG_SEQ.split('-').map(v=>Number(v)>>>0);bootstrap.exports.r360_jit_set_log_seq?.(b,e,process.env.R360_JIT_LOG_DUMP?1:0);}

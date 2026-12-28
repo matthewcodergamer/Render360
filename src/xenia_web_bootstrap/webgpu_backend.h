@@ -11,9 +11,10 @@ namespace render360::xenia_web {
 
 // Command stream words: [op | (payload words << 8)] then the payload.
 enum GpuStreamOp : uint32_t {
-  // dest offset in the shared memory buffer, byte length, then the bytes
-  // (padded to 4). Copied at record time: the guest may rewrite the source
-  // before the stream is replayed.
+  // dest offset in the shared memory buffer (page aligned; bit 0:
+  // kGpuStreamEarly), byte length, then the bytes (padded to 4). Copied at
+  // record time: the guest may rewrite the source before the stream is
+  // replayed.
   kGpuStreamUpload = 1,
   // A translated shader, once per (ucode, modification): id, stage (0 vertex,
   // 1 pixel), texture binding count, sampler binding count, SPIR-V word
@@ -38,8 +39,8 @@ enum GpuStreamOp : uint32_t {
   // A texture: id, format (WebGpuTextureFormat), dimension (0 2D array,
   // 1 3D, 2 cube), width, height, depth or layers, mip levels.
   kGpuStreamTexture = 8,
-  // Texture data load (webgpu_textures.cpp LoadTextureData): id, load
-  // shader, expand, scratch size, base offset / size and mips offset / size
+  // Texture data load (webgpu_textures.cpp LoadTextureData): id (bit 31:
+  // kGpuStreamEarly), load shader, expand, scratch size, base offset / size and mips offset / size
   // in shared memory, dispatch count, copy count, then the dispatches
   // (source, LoadConstants, 3 group counts) and copies (buffer offset,
   // bytes per row, rows per image, mip level, layers, width, height, depth).
@@ -62,7 +63,17 @@ enum GpuStreamOp : uint32_t {
   kGpuStreamTextureDestroy = 13,
 };
 
+// Uploads and texture loads carry an "early" flag when nothing recorded since
+// the last swap reads what they replace or writes what they read: they may
+// run before all of the frame's commands, so they do not split its render
+// passes (each split makes a tile-based GPU store and load its targets).
+constexpr uint32_t kGpuStreamEarlyUpload = 1u;
+constexpr uint32_t kGpuStreamEarlyTextureLoad = 0x80000000u;
+
 // Pipeline state, following Xenia's VulkanPipelineCache::PipelineDescription.
+// The color and depth formats are those of the bound render targets, which
+// may include some the draw does not touch (write mask 0; depth always
+// passes and is not written).
 struct WebGpuPipelineDescription {
   uint32_t vertex_shader;  // stream shader id
   uint32_t pixel_shader;   // 0: none (depth only)
@@ -85,7 +96,7 @@ struct WebGpuPipelineDescription {
 struct WebGpuRenderTargetsKey {
   uint32_t surface_pitch;
   uint32_t msaa_samples;
-  uint32_t height;  // pixels the draws can reach (viewport / scissor bound)
+  uint32_t height;  // of the host targets: what EDRAM and the scissors reach
   uint32_t color_base[4];
   uint32_t color_format[4];
   uint32_t depth_base;
@@ -163,6 +174,10 @@ class WebGpuSharedMemory {
   // A resolve wrote the range on the GPU: valid there, no upload needed
   // until the CPU writes it.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+  // Whether the range was written on the GPU timeline since the last swap
+  // (resolves, and uploads that are not early).
+  bool WrittenThisFrame(uint32_t start, uint32_t length) const;
+  void EndFrame() { ++frame_; }
 
   uint64_t uploaded_bytes() const { return uploaded_bytes_; }
   uint32_t upload_ranges() const { return upload_ranges_; }
@@ -170,10 +185,14 @@ class WebGpuSharedMemory {
  private:
   bool PageValid(uint32_t page) const;
   void MarkValid(uint32_t page);
-  void Upload(uint32_t page_first, uint32_t page_count);
+  void Upload(uint32_t page_first, uint32_t page_count, bool early);
 
   // Write generation each page had when it was made valid (0: not valid).
   std::vector<uint32_t> valid_generation_;
+  // Frame (swap count) each page was last used by a recorded command, and
+  // last written on the GPU timeline.
+  std::vector<uint32_t> used_frame_, written_frame_;
+  uint32_t frame_ = 1;
   uint64_t uploaded_bytes_ = 0;
   uint32_t upload_ranges_ = 0;
 };

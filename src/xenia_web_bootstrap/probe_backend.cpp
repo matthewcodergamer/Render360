@@ -633,8 +633,10 @@ uint32_t g_call_class_generation = 1, g_call_class_seen_generation = 0;
 // function this resolver is running is deferred: that function completes
 // (CALL_TAIL ends its frame), and the target runs here in its place at the
 // same depth, iteratively.
+}  // namespace
 R360_FIBER_LOCAL uint32_t g_tail_frames_active = 0;
 R360_FIBER_LOCAL bool g_pending_tail_valid = false;
+namespace {
 R360_FIBER_LOCAL uint32_t g_pending_tail_address = 0;
 R360_FIBER_LOCAL uint32_t g_pending_tail_flags = 0;
 R360_FIBER_LOCAL xe::cpu::Module* g_pending_tail_module = nullptr;
@@ -652,13 +654,7 @@ bool TranslateNestedGuestAddress(uint32_t address, xe::cpu::Module* module) {
     return true;
   }
   ++g_tail_frames_active;
-  bool ok = TranslateNestedGuestAddressOnce(address, module, flags);
-  while (ok && g_pending_tail_valid) {
-    g_pending_tail_valid = false;
-    ok = TranslateNestedGuestAddressOnce(g_pending_tail_address,
-                                         g_pending_tail_module,
-                                         g_pending_tail_flags);
-  }
+  const bool ok = TranslateNestedGuestAddressOnce(address, module, flags) && RunPendingGuestTails();
   --g_tail_frames_active;
   g_pending_tail_valid = false;
   return ok;
@@ -989,9 +985,60 @@ __attribute__((noinline)) bool TranslateNestedGuestAddressFull(
   }
   return fragment_translated;
 }
+// JitCallTarget's answers, valid like LookupMemo's.
+struct CallTargetMemo {
+  uint32_t address = 0, function = 0, cache_epoch = 0, content_epoch = 0;
+};
+std::array<CallTargetMemo, 8192> g_call_target_memo;
+
 bool ResolveNestedGuestCall(xe::cpu::Function* function) { return function && TranslateNestedGuestAddress(function->address(), function->module()); }
 bool ResolveNestedGuestAddress(uint32_t address) { return TranslateNestedGuestAddress(address, nullptr); }
 }  // namespace
+
+bool RunPendingGuestTails() {
+  while (g_pending_tail_valid) {
+    g_pending_tail_valid = false;
+    if (!TranslateNestedGuestAddressOnce(g_pending_tail_address, g_pending_tail_module, g_pending_tail_flags)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+uint32_t JitCallTarget(uint32_t address) {
+  if (StackHeadroom() < kMinNestedStackHeadroom || !JitEnabled()) return 0;
+  CallTargetMemo& memo = g_call_target_memo[(address >> 2) & 8191u];
+  if (memo.address == address && memo.function && memo.cache_epoch == g_cache_epoch &&
+      memo.content_epoch == GetWasmBackendExecutableContentEpoch()) {
+    ++g_translation_cache_hits;
+    return memo.function;
+  }
+  if ((address & 3u) || IsKernelImportThunk(address)) return 0;
+  const CachedTranslation* cached = LookupTranslation(TranslationKey(address, 0u, false));
+  // Code that points into its HIR builder runs with the cache entry pinned.
+  if (!cached || !cached->jit.function || !cached->jit.builder_free) return 0;
+  memo = {address, cached->jit.function, g_cache_epoch, GetWasmBackendExecutableContentEpoch()};
+  ++g_translation_cache_hits;
+  return memo.function;
+}
+
+uint32_t JitSharedGprHelper(uint32_t address, bool* restores) {
+  uint32_t first_gpr = 0;
+  *restores = true;
+  if (MatchSharedEpilogReturnSignature(address, &first_gpr)) return first_gpr;
+  // std rN..r31 below the LR word at -8(r1), stw r12,-8(r1), blr.
+  *restores = false;
+  uint8_t raw[20 * 4] = {};
+  if ((address & 3u) || !ReadSparseGuestMemory(address, raw, 4)) return 0;
+  first_gpr = (ReadBigEndian32(raw) >> 21) & 31u;
+  if (first_gpr < 14u || !ReadSparseGuestMemory(address, raw, (34u - first_gpr) * 4u)) return 0;
+  uint32_t at = 0;
+  for (uint32_t reg = first_gpr; reg <= 31u; ++reg, at += 4) {
+    const uint32_t disp = uint32_t(-16 - int32_t(31u - reg) * 8) & 0xFFFFu;
+    if (ReadBigEndian32(raw + at) != (0xF8010000u | reg << 21 | disp)) return 0;
+  }
+  return ReadBigEndian32(raw + at) == 0x9181FFF8u && ReadBigEndian32(raw + at + 4) == 0x4E800020u ? first_gpr : 0;
+}
 
 void ResetProbeTelemetry() { g_probe_telemetry = {}; }
 bool WantsTranslatedBuilder() { return g_retain_pending; }

@@ -94,14 +94,19 @@ export function getBootstrapWasiHost(bootstrap){return wasiHostByInstance.get(bo
 async function instantiateVerifiedBootstrap({url,metadataUrl,fetchImpl,onStdout,onStderr,cryptoImpl}){
   if(typeof WebAssembly!=='object')throw new Error('WebAssembly is unavailable');
   if(typeof fetchImpl!=='function')throw new Error('fetch is unavailable');
-  const [metadataResponse,response]=await Promise.all([
-    fetchImpl(metadataUrl,{cache:'no-store'}),
-    fetchImpl(url,{cache:'no-store'}),
-  ]);
-  if(!metadataResponse?.ok)throw new Error(`Render360 bootstrap metadata fetch failed: HTTP ${metadataResponse?.status??0}`);
-  if(!response?.ok)throw new Error(`Render360 bootstrap fetch failed: HTTP ${response?.status??0}`);
-  const [metadata,bytes]=await Promise.all([metadataResponse.json(),response.arrayBuffer()]);
-  const identity=await validatePpcBootstrapAsset(bytes,metadata,{cryptoImpl});
+  const load=async cache=>{
+    const [metadataResponse,response]=await Promise.all([fetchImpl(metadataUrl,{cache}),fetchImpl(url,{cache})]);
+    if(!metadataResponse?.ok)throw new Error(`Render360 bootstrap metadata fetch failed: HTTP ${metadataResponse?.status??0}`);
+    if(!response?.ok)throw new Error(`Render360 bootstrap fetch failed: HTTP ${response?.status??0}`);
+    const [metadata,bytes]=await Promise.all([metadataResponse.json(),response.arrayBuffer()]);
+    return {bytes,identity:await validatePpcBootstrapAsset(bytes,metadata,{cryptoImpl})};
+  };
+  // Ask the server whether the stored copy is current instead of downloading
+  // 4 MB on every launch. The two files are checked against each other: if
+  // they do not match, fetch both afresh.
+  let asset;
+  try{asset=await load('no-cache');}catch{asset=await load('reload');}
+  const {bytes,identity}=asset;
   const host=createRender360BrowserImports({onStdout,onStderr});
   const module=await WebAssembly.compile(bytes);
   let instance;

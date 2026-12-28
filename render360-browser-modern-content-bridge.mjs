@@ -1,8 +1,8 @@
 import {browserGuestRunOptions} from './render360-guest-fibers.mjs';
 import {installRender360Buffer} from './render360-byte-buffer.mjs';
-import {createBrowserTitlePpcSession,createBrowserTitleThreadScheduler,discardRender360Bootstrap,loadRender360Bootstrap} from './render360-browser-title-runtime.mjs';
+import {createBrowserTitlePpcSession,createBrowserTitleThreadScheduler,discardRender360Bootstrap,getBootstrapWasiHost,loadRender360Bootstrap} from './render360-browser-title-runtime.mjs';
 import {wrapCoreTrap} from './render360-trap-report.mjs';
-import {describeKernelBoundary,handoffDefaultXex} from './render360-title-controller.mjs';
+import {createTitleImage,describeKernelBoundary,handoffDefaultXex} from './render360-title-controller.mjs';
 import {extractXex2EncryptedImageKey} from './render360-iso-title-controller.mjs';
 import {submitCapturedTitleGpuTraffic} from './render360-title-gpu-traffic.mjs';
 import {inspectCapturedXenosShaders} from './render360-xenos-shader-runtime.mjs';
@@ -11,7 +11,8 @@ import {captureTitleFrontbuffer,ensureTitleWebGPUCanvas,hideTitleFrontbuffer,pre
 import {createRgbaFramePresenter} from './render360-webgpu-runtime.mjs';
 import {createXenosWebGpuPlayPath,webGpuPlayPathRequested} from './render360-webgpu-play.mjs';
 import {browserPerformanceDefaults,createAdaptivePerformancePolicy} from './render360-performance-policy.mjs';
-import {prepareStfsGuestVfs,prepareXexGuestVfs,runWithGuestVfsRetries} from './render360-guest-vfs.mjs';
+import {hasGuestAsyncIo,prepareStfsGuestVfs,prepareXexGuestVfs,runWithGuestVfsRetries} from './render360-guest-vfs.mjs';
+import {readStfsEntryBytes} from './render360-stfs-browser-extractor.mjs';
 import {readGpuActivitySignature,readXenosShaderSignature} from './render360-runtime-inspection-cache.mjs';
 
 installRender360Buffer();
@@ -46,7 +47,7 @@ function guestRunOptions(bootstrap,onStage,config={}){
       if(play.path){
         if(play.path.frame())return play.path.takeFrameMetrics?.()??null;
       }
-      const frame=captureTitleFrontbuffer({bootstrap});
+      const frame=captureTitleFrontbuffer({bootstrap,view:true});
       const p0=globalThis.performance?.now?.()??Date.now();
       if(frame?.captured)presentTitleFrontbuffer(frame);
       return {presentCpuMs:(globalThis.performance?.now?.()??Date.now())-p0,jsReplayMs:0};
@@ -78,6 +79,12 @@ async function readStfsDefaultXex(core,file,onStage){
   const total=Number(mount.defaultXex.length||0);
   if(!total||total>MAX_XEX_BYTES)throw new Error(`Package default.xex exceeds the current browser staging limit (${Math.ceil(MAX_XEX_BYTES/1048576)} MB)`);
   stage(onStage,'extract','Extracting default.xex…',{done:0,total});
+  try{
+    const bytes=await readStfsEntryBytes(file,{entry:mount.defaultXex,stfs:mount.stfs,onProgress:p=>stage(onStage,'extract','Extracting default.xex…',{done:p.bytesDone,total:p.bytesTotal})});
+    if(String.fromCharCode(...bytes.subarray(0,4))!=='XEX2')throw new Error('not an XEX2 image');
+    stage(onStage,'extract','default.xex ready',{done:total,total});
+    return {bytes,inputKind:'stfs',package:{mount}};
+  }catch(error){console.warn('[Render360] Fast package read failed; using the block extractor:',error?.message||error);}
   const extracted=await core.extractStfsEntry(file,mount.defaultXex.index,{
     captureLimit:total,
     onProgress:p=>stage(onStage,'extract','Extracting default.xex…',{done:p.bytesDone||0,total:p.bytesTotal||total}),
@@ -87,17 +94,15 @@ async function readStfsDefaultXex(core,file,onStage){
   return {bytes:extracted.captured,inputKind:'stfs',package:{mount,extract:extracted}};
 }
 
-async function translateOnlyXex({core,bootstrap,bytes,onStage}){
+async function translateOnlyXex({core,bootstrap,image,securityKey,onStage}){
   stage(onStage,'translate','Preparing retail XEX image…');
-  let securityKey=null;
-  try{securityKey=extractXex2EncryptedImageKey(bytes);}catch(error){throw new Error(`XEX security metadata could not be read: ${error.message}`);}
   const setExecute=pick(bootstrap,'r360_ppc_probe_set_execute_on_translate');
   const getExecute=pick(bootstrap,'r360_ppc_probe_execute_on_translate');
   if(typeof setExecute!=='function'||typeof getExecute!=='function')throw new Error('Published browser bootstrap does not support side-effect-free title translation');
   const previous=getExecute()>>>0;
   if((setExecute(0)>>>0)!==0)throw new Error('Unable to enter translation-only PPC mode');
   let result;
-  try{result=await handoffDefaultXex({core,bootstrap,defaultXex:bytes,encryptedSecurityKey:securityKey,scanEntryFunction:true});}
+  try{result=await handoffDefaultXex({core,bootstrap,image,keepImage:true,encryptedSecurityKey:securityKey,scanEntryFunction:true});}
   catch(error){
     const blocker=error?.render360??{kind:'title-translation-failure',message:error?.message||String(error)};
     stage(onStage,'blocked',error?.message||String(error),{blocker});
@@ -112,24 +117,23 @@ async function translateOnlyXex({core,bootstrap,bytes,onStage}){
 // Registers the title's files with the native kernel VFS (game:, d:,
 // \Device\Cdrom0) so NtCreateFile/NtReadFile see the real package contents.
 async function prepareGuestVfs({core,bootstrap,file,prepared,onStage}){
+  const host=getBootstrapWasiHost(bootstrap);
   try{
     if(prepared.inputKind==='stfs'&&prepared.package?.mount){
       stage(onStage,'extract','Indexing package files for the Xbox file system…');
-      const vfs=await prepareStfsGuestVfs({core,bootstrap,file,mount:prepared.package.mount,defaultXex:prepared.bytes});
+      const vfs=await prepareStfsGuestVfs({core,bootstrap,host,file,mount:prepared.package.mount,defaultXex:prepared.bytes});
       stage(onStage,'extract',`Package file system ready · ${vfs.registered} entries · ${(vfs.eagerBytes/1048576).toFixed(1)} MB preloaded`);
       return vfs;
     }
-    return prepareXexGuestVfs({bootstrap,defaultXex:prepared.bytes});
+    return prepareXexGuestVfs({bootstrap,defaultXex:prepared.bytes,file,host});
   }catch(error){
     console.warn('[Render360] Guest file system unavailable:',error);
     return {available:false,error:error?.message||String(error),fetchPending:async()=>false};
   }
 }
 
-async function executeNativeHirCompatibility({core,bootstrap,bytes,onStage,vfs=null,config={}}){
+async function executeNativeHirCompatibility({core,bootstrap,image,securityKey,onStage,vfs=null,config={}}){
   stage(onStage,'execute','Generated-WASM entry is not callable; entering native HIR compatibility executor…');
-  let securityKey=null;
-  try{securityKey=extractXex2EncryptedImageKey(bytes);}catch(error){throw new Error(`XEX security metadata could not be read: ${error.message}`);}
   const setExecute=pick(bootstrap,'r360_ppc_probe_set_execute_on_translate');
   const getExecute=pick(bootstrap,'r360_ppc_probe_execute_on_translate');
   if(typeof setExecute!=='function'||typeof getExecute!=='function')throw new Error('Published browser bootstrap does not support native HIR compatibility execution');
@@ -140,7 +144,7 @@ async function executeNativeHirCompatibility({core,bootstrap,bytes,onStage,vfs=n
   let result;
   try{
     result=await runWithGuestVfsRetries(
-      ()=>handoffDefaultXex({core,bootstrap,defaultXex:bytes,encryptedSecurityKey:securityKey,scanEntryFunction:true,prepareMainThreadContext:true,...guestRunOptions(bootstrap,onStage,config)}),
+      ()=>handoffDefaultXex({core,bootstrap,image,encryptedSecurityKey:securityKey,scanEntryFunction:true,prepareMainThreadContext:true,hostIo:vfs?.fetchPending??null,...guestRunOptions(bootstrap,onStage,config)}),
       {bootstrap,fetchPending:vfs?.fetchPending??(async()=>false),onRetry:(pending,attempt)=>stage(onStage,'extract',`Loading ${pending.path} for the title (${attempt})…`)},
     );
   }finally{
@@ -308,7 +312,12 @@ async function runModernXboxContentInner({core,file,type,onStage=null,config={}}
   const bootstrap=await getBootstrap(onStage);holder.bootstrap=bootstrap;if(run!==activeRun)return null;
   const prepared=kind==='xex'?await readDirectXex(file,onStage):await readStfsDefaultXex(core,file,onStage);
   const guestVfs=await prepareGuestVfs({core,bootstrap,file,prepared,onStage});if(run!==activeRun)return null;
-let result=await translateOnlyXex({core,bootstrap,bytes:prepared.bytes,onStage});if(run!==activeRun)return null;
+let securityKey=null;
+try{securityKey=extractXex2EncryptedImageKey(prepared.bytes);}catch(error){throw new Error(`XEX security metadata could not be read: ${error.message}`);}
+// Keep one copy of the executable, and only until the title starts.
+const image=createTitleImage(prepared.bytes,{reusable:!hasGuestAsyncIo(bootstrap)});
+prepared.bytes=null;if(prepared.package?.extract)prepared.package.extract.captured=null;
+let result=await translateOnlyXex({core,bootstrap,image,securityKey,onStage});if(run!==activeRun)return null;
 let threaded=null,xenosPlayPath=null,xenosCanvas=null,rendererOverride=null;
 const generatedSession=await createBrowserTitlePpcSession({bootstrap,clearContext:true});
 if(generatedSession.functionCount>0&&config.renderer==='webgpu-xenos'){
@@ -330,6 +339,7 @@ if(generatedSession.functionCount>0){
   const cfgCount=tiers.filter(item=>item?.tier==='cfg-fallback').length;
   stage(onStage,'execute',`Generated-WASM session ready · ${generatedSession.functionCount} function${generatedSession.functionCount===1?'':'s'}${cfgCount?` · ${cfgCount} resumable CFG`:''}`);
   try{
+    image.release();
     threaded=await attachScheduler({bootstrap,result,onStage,config,preparedSession:generatedSession});
   }catch(error){
     try{xenosPlayPath?.destroy?.();}catch{}
@@ -338,7 +348,7 @@ if(generatedSession.functionCount>0){
   }
 }else{
   console.warn(`[Render360] Generated-WASM callable/CFG session produced 0 runnable functions for 0x${(result.entry>>>0).toString(16)}; switching this STFS/XEX title to native HIR compatibility execution`);
-  result=await executeNativeHirCompatibility({core,bootstrap,bytes:prepared.bytes,onStage,vfs:guestVfs,config});
+  result=await executeNativeHirCompatibility({core,bootstrap,image,securityKey,onStage,vfs:guestVfs,config});
 }
 if(run!==activeRun)return null;
 const perfDefaults=browserPerformanceDefaults();

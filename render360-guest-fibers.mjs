@@ -6,11 +6,27 @@
 // thread on its own C stack until the title's primary thread returns.
 
 import {PerfStats,createPerfOverlay} from './render360-perf-overlay.mjs';
+import {applyMemoryLimits,hasGuestAsyncIo,pendingGuestVfsRead} from './render360-guest-vfs.mjs';
 const pick=(bootstrap,name)=>bootstrap?.exports?.[name]??bootstrap?.exports?.[`_${name}`];
 
 export function hasGuestFibers(bootstrap){
   return ['r360_fiber_reset','r360_fiber_prepare','r360_fiber_entry','asyncify_get_state','asyncify_stop_unwind','asyncify_start_rewind','_emscripten_stack_restore']
     .every(name=>typeof bootstrap?.exports?.[name]==='function');
+}
+
+// Gives the page a turn between guest slices. A nested setTimeout(0) sleeps
+// at least 4 ms in every browser, about a seventh of the time next to 25 ms
+// slices; a message is delivered at once. Every few turns still go through a
+// timer so timers and painting cannot be starved.
+function createHostTurn(){
+  if(typeof MessageChannel!=='function')return {turn:()=>new Promise(resolve=>setTimeout(resolve,0)),close(){}};
+  const {port1,port2}=new MessageChannel();
+  let done=null,turns=0;
+  port1.onmessage=()=>{const resolve=done;done=null;resolve?.();};
+  return {
+    turn:()=>new Promise(resolve=>{if(++turns%8===0)setTimeout(resolve,0);else{done=resolve;port2.postMessage(0);}}),
+    close(){port1.onmessage=null;port1.close();port2.close();},
+  };
 }
 
 // Runs `callPrimary` (the export that enters the title's primary thread) with
@@ -23,15 +39,22 @@ export function hasGuestFibers(bootstrap){
 // (frames, input, UI) before the guest is rewound. `signal` (AbortSignal)
 // stops a sliced run at the next slice; the result is then
 // {stopped:'aborted'}.
-export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,sliceMs=0,onSlice=null,signal=null,yieldToHost=null}={}){
+//
+// hostIo(pending) reads file bytes the host cannot supply synchronously
+// (render360-guest-vfs.mjs fetchPending). The guest thread that asked waits
+// in place and carries on once it resolves true.
+export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,sliceMs=0,onSlice=null,signal=null,yieldToHost=null,hostIo=null}={}){
   if(!hasGuestFibers(bootstrap))return {result:callPrimary(),fibers:null};
   const e=bootstrap.exports;
   const restoreStack=e._emscripten_stack_restore;
   const baseStack=typeof e.emscripten_stack_get_current==='function'?(e.emscripten_stack_get_current()>>>0):0;
   const slicing=sliceMs>0&&typeof e.r360_fiber_set_host_slice==='function';
-  const hostTurn=yieldToHost||(()=>new Promise(resolve=>setTimeout(resolve,0)));
+  const asyncIo=typeof hostIo==='function'&&hasGuestAsyncIo(bootstrap);
+  const host=yieldToHost?{turn:yieldToHost,close(){}}:createHostTurn();
+  const threadsStarted=()=>typeof e.r360_fiber_threads_started==='function'?e.r360_fiber_threads_started()>>>0:Math.max(0,(e.r360_fiber_count()>>>0)-1);
   e.r360_fiber_reset(1);
-  const stats={switches:0,threads:0,endedOn:0,slices:0,stopped:null};
+  if(asyncIo)e.r360_fiber_set_host_io(1);
+  const stats={switches:0,threads:0,endedOn:0,slices:0,ioWaits:0,ioWaitMs:0,stopped:null};
   let result;
   try{
     if(slicing)e.r360_fiber_set_host_slice(sliceMs);
@@ -40,11 +63,20 @@ export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,
       const state=e.asyncify_get_state();
       if(state===1){
         e.asyncify_stop_unwind();
-        if(slicing&&(e.r360_fiber_take_host_yield()>>>0)){
+        if(asyncIo&&(e.r360_fiber_take_host_io()>>>0)){
+          const started=globalThis.performance?.now?.()??Date.now();
+          let ready=false;
+          try{ready=!!(await hostIo(pendingGuestVfsRead(bootstrap)));}
+          catch(error){console.warn('[Render360] game file read failed:',error?.message||error);}
+          ++stats.ioWaits;stats.ioWaitMs+=(globalThis.performance?.now?.()??Date.now())-started;
+          if(signal?.aborted){stats.stopped='aborted';result=0;break;}
+          e.r360_fiber_complete_host_io(ready?1:0);
+          if(slicing)e.r360_fiber_set_host_slice(sliceMs);
+        }else if(slicing&&(e.r360_fiber_take_host_yield()>>>0)){
           ++stats.slices;
-          stats.threads=Math.max(0,(e.r360_fiber_count()>>>0)-1);
+          stats.threads=threadsStarted();
           if(onSlice)await onSlice(stats);
-          await hostTurn();
+          await host.turn();
           if(signal?.aborted){stats.stopped='aborted';result=0;break;}
           e.r360_fiber_set_host_slice(sliceMs);
         }
@@ -62,7 +94,7 @@ export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,
       if(kind===2)e.asyncify_start_rewind(e.r360_fiber_asyncify_data()>>>0);
       result=(e.r360_fiber_current()>>>0)===0?callPrimary():(e.r360_fiber_entry()>>>0);
     }
-    stats.threads=Math.max(0,(e.r360_fiber_count()>>>0)-1);
+    stats.threads=threadsStarted();
     stats.endedOn=e.r360_fiber_current()>>>0;
     stats.endedOnThread=stats.endedOn?(e.r360_fiber_thread(stats.endedOn)>>>0):0;
   }finally{
@@ -71,6 +103,7 @@ export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,
     if(baseStack)restoreStack(baseStack);
     if(slicing)e.r360_fiber_set_host_slice(0);
     e.r360_fiber_reset(0);
+    host.close();
   }
   return {result,fibers:stats};
 }
@@ -87,13 +120,14 @@ export function browserGuestRunOptions({bootstrap,onProgress=null,onFrame=null,o
   let lastReport=0;
   globalThis.render360GuestRun={stop:()=>controller.abort(),signal:controller.signal};
   const read=name=>{const f=bootstrap?.exports?.[name];return typeof f==='function'?(f()>>>0):0;};
+  applyMemoryLimits(bootstrap);
   // System message boxes (XamShowMessageBoxUI) are answered by the player.
   if(globalThis.document)bootstrap?.exports?.r360_xam_dialog_set_host_answers?.(1);
   // Separate guest CPU, software rasterizer, WebGPU JS replay, GPU timestamps,
   // and synchronous page/present work; these are distinct measurements.
   const perf=new PerfStats();
   const overlay=globalThis.document?createPerfOverlay():null;
-  let sliceExit=now(),lastSoftRenderUs=read('r360_xenos_soft_render_us'),lastOverlay=0;
+  let sliceExit=now(),lastSoftRenderUs=read('r360_xenos_soft_render_us'),lastOverlay=0,lastIoWaitMs=0;
   return {guestSliceMs:sliceMs,signal:controller.signal,onGuestSlice:s=>{
     const t=now();
     const renderUs=read('r360_xenos_soft_render_us');
@@ -112,7 +146,9 @@ export function browserGuestRunOptions({bootstrap,onProgress=null,onFrame=null,o
       jsReplayMs=Number(frameResult?.jsReplayMs??0);
       perf.framePresented(now());
     }
-    perf.slice(t,t-sliceExit,softRasterizerMs,presentMs,jsReplayMs);
+    // Waiting for the disc is not guest CPU time.
+    const ioWaitMs=(s?.ioWaitMs||0)-lastIoWaitMs;lastIoWaitMs=s?.ioWaitMs||0;
+    perf.slice(t,Math.max(0,t-sliceExit-ioWaitMs),softRasterizerMs,presentMs,jsReplayMs);
     const counter=bootstrap?.exports?.r360_perf_counter,idle=bootstrap?.exports?.r360_fiber_idle_ms;
     if(typeof counter==='function')perf.counters(t,counter(0),counter(1),typeof idle==='function'?idle():0);
     const gpuTimestamp=gpuTimestampMs?.();

@@ -71,6 +71,8 @@ export function createRender360BrowserImports({onStdout=null,onStderr=null}={}){
     holder,
     registerHostFile(reader){if(typeof reader?.readSync!=='function')throw new TypeError('host file reader needs readSync(offset,length)');const fd=nextHostFd++;hostFiles.set(fd,reader);return fd;},
     releaseHostFile(fd){hostFiles.delete(fd>>>0);},
+    // A new title: drop the previous one's files with their caches.
+    releaseHostFiles(){hostFiles.clear();},
     imports:{
       env:{emscripten_notify_memory_growth:()=>{}},
       wasi_snapshot_preview1:{fd_write:write,fd_pread:fdPread,clock_time_get:clockTimeGet,fd_close:fdClose,environ_sizes_get:environSizesGet,environ_get:environGet,fd_seek:fdSeek},

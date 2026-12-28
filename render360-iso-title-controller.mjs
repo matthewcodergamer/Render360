@@ -1,6 +1,6 @@
 import {mountXdvdfs} from './render360-xdvdfs.mjs';
-import {handoffDefaultXex} from './render360-title-controller.mjs';
-import {prepareIsoGuestVfs,runWithGuestVfsRetries} from './render360-guest-vfs.mjs';
+import {createTitleImage,handoffDefaultXex} from './render360-title-controller.mjs';
+import {hasGuestAsyncIo,prepareIsoGuestVfs,runWithGuestVfsRetries} from './render360-guest-vfs.mjs';
 
 const be32=(b,o)=>((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
 const pick=(bootstrap,name)=>bootstrap?.exports?.[name]??bootstrap?.exports?.[`_${name}`];
@@ -18,7 +18,7 @@ export async function handoffXboxIso({core,bootstrap,isoSource,encryptedSecurity
   if(defaultNode.isDirectory)throw new Error('XDVDFS default.xex is a directory');
   if(defaultNode.size<0x18)throw new Error('XDVDFS default.xex is too small');
   if(defaultNode.size>maxDefaultXexBytes)throw new Error(`default.xex exceeds bounded title staging limit ${defaultNode.size}/${maxDefaultXexBytes}`);
-  const defaultXex=await volume.readDefaultXex({maxBytes:maxDefaultXexBytes});
+  let defaultXex=await volume.readDefaultXex({maxBytes:maxDefaultXexBytes});
   const securityKey=encryptedSecurityKey??extractXex2EncryptedImageKey(defaultXex);
   // Expose the disc to the native kernel file system (game:/d:/\Device\Cdrom0).
   let guestVfs=null;
@@ -38,10 +38,15 @@ export async function handoffXboxIso({core,bootstrap,isoSource,encryptedSecurity
   }
 
   // guestRun: browser time slicing for the continuous run (render360-guest-fibers.mjs).
-  const handoffArgs={core,bootstrap,defaultXex,encryptedSecurityKey:securityKey,useDevkitKey,entryBytes,scanEntryFunction,implementedKernelExports,initialGprs,...guestRun};
+  const hostIo=guestVfs?.fetchPending??null;
+  // The executable is only needed again when the boot has to be repeated:
+  // release it (tens of megabytes) before the title starts running.
+  const image=createTitleImage(defaultXex,{reusable:!hasGuestAsyncIo(bootstrap)});
+  defaultXex=null;
+  const handoffArgs={core,bootstrap,image,encryptedSecurityKey:securityKey,useDevkitKey,entryBytes,scanEntryFunction,implementedKernelExports,initialGprs,hostIo,...guestRun};
   let handoff;
   try{
-    handoff=await handoffDefaultXex(handoffArgs);
+    handoff=await handoffDefaultXex({...handoffArgs,keepImage:translationOnly&&executeHirCompatibilityFallback});
   }finally{
     if(translationOnly)setExecute(previousExecute?1:0);
   }
@@ -85,6 +90,7 @@ export async function handoffXboxIso({core,bootstrap,isoSource,encryptedSecurity
       console.info(`[Render360] Native HIR compatibility result status=${compatibilityExecution.executionStatus} instructions=${compatibilityExecution.executionInstructions} boundary=${compatibilityExecution.runtimeBoundary}`);
       handoff={...handoff,entryExecutedDuringTranslation:true,compatibilityExecution};
     }else{
+      image.release();
       handoff={...handoff,runtimeBoundary:'translation-only',entryExecutedDuringTranslation:false,compatibilityExecution:null};
     }
   }else{

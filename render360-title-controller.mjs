@@ -7,6 +7,13 @@ import { installBrowserTitleHle, readBrowserTitleHleTelemetry } from './render36
 import { kernelExportName } from './render360-kernel-export-names.mjs';
 
 const be32=(b,o)=>((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
+// The same bytes as a Buffer, without copying them.
+const byteView=bytes=>{
+  if(bytes instanceof Buffer)return bytes;
+  const u=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
+  // Node's Buffer makes views with from(); R360Buffer is a Uint8Array class.
+  return typeof Buffer.allocUnsafe==='function'?Buffer.from(u.buffer,u.byteOffset,u.byteLength):new Buffer(u.buffer,u.byteOffset,u.byteLength);
+};
 const pick=(bootstrap,n)=>bootstrap.exports[n]??bootstrap.exports[`_${n}`];
 const maybe=(bootstrap,n)=>typeof pick(bootstrap,n)==='function'?pick(bootstrap,n):null;
 const moduleId=name=>name.toLowerCase()==='xboxkrnl.exe'?1:name.toLowerCase()==='xam.xex'?2:0;
@@ -411,18 +418,49 @@ function stagePreparedPeImage(bootstrap,prepared,xexEntry,xex=null){
   }
   new Uint8Array(bootstrap.exports.memory.buffer,input,prepared.length).set(prepared);
   if((pick(bootstrap,'r360_pe_guest_load_at_entry')(input,prepared.length,xexEntry>>>0)>>>0)!==1)throw new Error(`prepared PE guest load failed 0x${(pick(bootstrap,'r360_pe_guest_status')()>>>0).toString(16)}`);
+  // The image is in guest memory now: give its staging copy back.
+  maybe(bootstrap,'r360_xex_guest_mapper_release_input')?.();
   return {input,capacity:cap,stagingGrew};
 }
 
-export async function handoffDefaultXex({core,bootstrap,defaultXex,encryptedSecurityKey=null,useDevkitKey=false,entryBytes=8,scanEntryFunction=false,implementedKernelExports={},initialGprs={},installDefaultBrowserHle=true,prepareMainThreadContext=false,guestSliceMs=0,onGuestSlice=null,signal=null}){
-  const xex=Buffer.from(defaultXex);
-  if(xex.length<0x18||xex.toString('ascii',0,4)!=='XEX2')throw new Error('default.xex is not XEX2');
-  const headerSize=be32(xex,8);
-  if(headerSize<0x18||headerSize>xex.length)throw new Error('default.xex header size out of bounds');
+/**
+ * A title's default.xex and the image prepared from it. Preparing (decrypt,
+ * decompress) is a large part of boot time and both forms are tens of
+ * megabytes, so the image is prepared once for the translation pass and the
+ * run, and each copy is dropped as soon as nothing will read it again.
+ * reusable: the boot may be repeated (a core without asynchronous file reads).
+ */
+export function createTitleImage(defaultXex,{reusable=false}={}){
+  let bytes=byteView(defaultXex),prepared=null;
+  if(bytes.length<0x18||bytes.toString('ascii',0,4)!=='XEX2')throw new Error('default.xex is not XEX2');
+  const headerSize=be32(bytes,8);
+  if(headerSize<0x18||headerSize>bytes.length)throw new Error('default.xex header size out of bounds');
+  const header=Buffer.from(bytes.subarray(0,headerSize));
+  return {
+    header,headerSize,
+    async take({core,bootstrap,encryptedSecurityKey,useDevkitKey,keep=false}){
+      if(!prepared){
+        if(!bytes)throw new Error('title image already released');
+        prepared=await prepareRetailXexImage({core,bootstrap,header,body:bytes.subarray(headerSize),encryptedSecurityKey,useDevkitKey});
+      }
+      const image=prepared;
+      if(!keep&&!reusable)prepared=null;
+      if(!reusable)bytes=null;
+      return image;
+    },
+    release(){bytes=prepared=null;},
+  };
+}
+
+export async function handoffDefaultXex({core,bootstrap,defaultXex=null,image=null,keepImage=false,hostIo=null,encryptedSecurityKey=null,useDevkitKey=false,entryBytes=8,scanEntryFunction=false,implementedKernelExports={},initialGprs={},installDefaultBrowserHle=true,prepareMainThreadContext=false,guestSliceMs=0,onGuestSlice=null,signal=null}){
+  const titleImage=image??createTitleImage(defaultXex);
+  defaultXex=null;
+  // Everything below reads only the XEX header, never the file's body.
+  const xex=titleImage.header,headerSize=titleImage.headerSize;
   const xexEntry=readXexEntryPoint(xex,headerSize);
   const importedLibraries=decodeXexImportLibraries(xex);
-  const header=xex.subarray(0,headerSize),body=xex.subarray(headerSize);
-  const prepared=await prepareRetailXexImage({core,bootstrap,header,body,encryptedSecurityKey,useDevkitKey});
+  let prepared=await titleImage.take({core,bootstrap,encryptedSecurityKey,useDevkitKey,keep:keepImage});
+  const preparedBytes=prepared.length;
 
   for(const n of ['r360_xex_guest_mapper_input_buffer','r360_xex_guest_mapper_input_capacity','r360_pe_guest_load','r360_pe_guest_load_at_entry','r360_pe_guest_status','r360_pe_guest_entry_address','r360_pe_guest_pe_entry_address','r360_title_handoff_reset','r360_title_handoff_translate_entry','r360_title_handoff_status','r360_title_handoff_entry_address','r360_title_handoff_bytes','r360_title_handoff_hir_instructions'])if(typeof pick(bootstrap,n)!=='function')throw new Error(`missing title-controller export ${n}`);
   // Each handoff is a fresh title boot: clear native kernel objects, pool,
@@ -458,6 +496,7 @@ export async function handoffDefaultXex({core,bootstrap,defaultXex,encryptedSecu
   const browserHle=!nativeTitleGpu&&installDefaultBrowserHle?installBrowserTitleHle({bootstrap,entry}):null;
   const effectiveKernelExports=browserHle?{...XENIA_BUILTIN_VARIABLE_EXPORTS,...browserHle.implementedKernelExports,...implementedKernelExports}:{...XENIA_BUILTIN_VARIABLE_EXPORTS,...implementedKernelExports};
   const kernelImports=buildKernelImportPlan(xex,prepared,{implementedExports:effectiveKernelExports});
+  prepared=null;  // the title may run for hours from here on
   const kernelRegistration=registerKernelImportPlan(bootstrap,kernelImports);
   const kernelVariableRegistration=installKernelVariableImports(bootstrap,kernelImports,xex,{entry,headerSize});
 
@@ -484,7 +523,7 @@ export async function handoffDefaultXex({core,bootstrap,defaultXex,encryptedSecu
   // Hot guest functions run as generated WebAssembly (render360-guest-jit.mjs);
   // globalThis.render360GuestJitMode = 0 keeps everything on the HIR executor.
   if(globalThis.render360GuestJitMode!==0)installGuestJit(bootstrap,{mode:globalThis.render360GuestJitMode||1});
-  const fiberRun=scanEntryFunction?await runWithGuestFibers(bootstrap,()=>scannedEntry()>>>0,{sliceMs:guestSliceMs,onSlice:onGuestSlice,signal}):{result:pick(bootstrap,'r360_title_handoff_translate_entry')(entryBytes)>>>0,fibers:null};
+  const fiberRun=scanEntryFunction?await runWithGuestFibers(bootstrap,()=>scannedEntry()>>>0,{sliceMs:guestSliceMs,onSlice:onGuestSlice,signal,hostIo}):{result:pick(bootstrap,'r360_title_handoff_translate_entry')(entryBytes)>>>0,fibers:null};
   // A sliced run the user stopped is not a translation failure.
   const stoppedByUser=fiberRun.fibers?.stopped==='aborted';
   const hir=stoppedByUser?1:fiberRun.result>>>0;
@@ -581,5 +620,5 @@ export async function handoffDefaultXex({core,bootstrap,defaultXex,encryptedSecu
   const browserHleTelemetry=browserHle?readBrowserTitleHleTelemetry({bootstrap,hle:browserHle}):null;
   const browserHleSummary=browserHle?{kind:'relocated-ppc-abi-shims',windowBase:browserHle.windowBase,windowBytes:browserHle.windowBytes,addresses:browserHle.addresses,telemetryAddresses:browserHle.telemetryAddresses}:null;
 
-  return {headerSize,preparedBytes:prepared.length,peStagingCapacity:peStage.capacity,peStagingGrew:peStage.stagingGrew,entry,xexEntry,peEntry,entrySource:'xex-optional-header',hir,handoffBytes:pick(bootstrap,'r360_title_handoff_bytes')()>>>0,status:pick(bootstrap,'r360_title_handoff_status')()>>>0,entryExecutionMode,startupGprCount,mainThreadContext,executionStatus,executionInstructions,executionR3Hex,executionBlockerKind,executionBlockerOpcode,executionBlockerAddress,memoryFaultAddress,memoryFaultCode,stackTrace,translatedFunctionCount,firstTranslatedFunction,runtimeBoundary,importedLibraries,kernelImports,kernelImportCount:kernelImports.plan.length,kernelRegistration,kernelVariableRegistration,kernelCalls,kernelLastStatus,reachedKernelBlocker,kernelBoundary,kernelTrace,firstKernelBlocker,titleGpuTelemetry,browserHle:browserHleSummary,browserHleTelemetry,guestFibers};
+  return {headerSize,preparedBytes,peStagingCapacity:peStage.capacity,peStagingGrew:peStage.stagingGrew,entry,xexEntry,peEntry,entrySource:'xex-optional-header',hir,handoffBytes:pick(bootstrap,'r360_title_handoff_bytes')()>>>0,status:pick(bootstrap,'r360_title_handoff_status')()>>>0,entryExecutionMode,startupGprCount,mainThreadContext,executionStatus,executionInstructions,executionR3Hex,executionBlockerKind,executionBlockerOpcode,executionBlockerAddress,memoryFaultAddress,memoryFaultCode,stackTrace,translatedFunctionCount,firstTranslatedFunction,runtimeBoundary,importedLibraries,kernelImports,kernelImportCount:kernelImports.plan.length,kernelRegistration,kernelVariableRegistration,kernelCalls,kernelLastStatus,reachedKernelBlocker,kernelBoundary,kernelTrace,firstKernelBlocker,titleGpuTelemetry,browserHle:browserHleSummary,browserHleTelemetry,guestFibers};
 }

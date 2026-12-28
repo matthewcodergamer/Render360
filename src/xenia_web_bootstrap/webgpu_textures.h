@@ -66,6 +66,10 @@ uint32_t WebGpuSamplerParameters(const xe::gpu::RegisterFile& regs,
 // if there is none. `host_swizzle` gets the swizzle to present it with.
 uint32_t WebGpuSwapTexture(const uint32_t* fetch_constant, uint32_t* host_swizzle);
 
+// End of a guest frame: destroys the least recently used textures while the
+// cache is over its memory limits (TextureCache::CompletedSubmissionUpdated).
+void WebGpuTexturesEndFrame();
+
 // Forgets every texture (a new stream consumer, r360_gpu_set_mode).
 void WebGpuTexturesReset();
 

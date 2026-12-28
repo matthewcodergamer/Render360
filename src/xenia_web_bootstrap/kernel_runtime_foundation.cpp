@@ -1,5 +1,7 @@
 #include <array>
 #include <cstdint>
+#include <iterator>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -29,9 +31,8 @@ constexpr uint32_t kXProcTypeIdle = 0;
 constexpr uint32_t kXProcTypeUser = 1;
 constexpr uint32_t kXProcTypeSystem = 2;
 constexpr uint32_t kTlsOutOfIndexes = 0xFFFFFFFFu;
-constexpr uint32_t kMaxThreads = 32;
+constexpr uint32_t kMaxThreads = 64;
 constexpr uint32_t kMaxTlsSlots = 64;
-constexpr uint32_t kMaxVirtualAllocations = 128;
 constexpr uint32_t kGuestTickFrequency = 50000000u;
 constexpr uint32_t kGuestPageSize = 4096u;
 constexpr uint32_t kGuestLargePageSize = 65536u;
@@ -58,16 +59,23 @@ constexpr uint32_t kXStatusNoMemory = 0xC0000017u;
 constexpr uint32_t kXStatusMemoryNotAllocated = 0xC00000A0u;
 constexpr uint32_t kXStatusAccessDenied = 0xC0000022u;
 // Browser guest stacks live in a dedicated 512 MiB sparse virtual arena below
-// the normal 0x82000000 retail XEX image region. Each thread owns a 16 MiB
+// the normal 0x82000000 retail XEX image region. Each thread owns an 8 MiB
 // slot, with the first page intentionally left unmapped as a downward-growing
 // stack guard. Mapping is fail-closed: if a title already occupies a slot,
 // thread creation fails rather than overwriting guest memory.
 constexpr uint32_t kGuestStackArenaBase = 0x60000000u;
-constexpr uint32_t kGuestStackSlotStride = 0x01000000u;
+constexpr uint32_t kGuestStackSlotStride = 0x00800000u;
 constexpr uint32_t kGuestStackGuardBytes = kGuestPageSize;
 constexpr uint32_t kGuestStackDefaultBytes = 0x00040000u;  // 256 KiB.
 constexpr uint32_t kGuestStackTopReserve = 0x100u;
-constexpr uint32_t kBrowserMainThreadReservedSlot = 16u;
+// The loader maps the primary thread's stack at 0x70000000 (up to 15 MiB, so
+// two slots); MmCreateKernelStack owns 0x78000000 and up.
+constexpr uint32_t kBrowserMainThreadReservedSlot = 32u;
+constexpr uint32_t kKernelStackFirstSlot = 48u;
+constexpr bool IsReservedStackSlot(uint32_t index) {
+  return index == kBrowserMainThreadReservedSlot ||
+         index == kBrowserMainThreadReservedSlot + 1u || index >= kKernelStackFirstSlot;
+}
 constexpr uint32_t kGuestStackMaxBytes =
     kGuestStackSlotStride - 2u * kGuestStackGuardBytes;
 
@@ -115,11 +123,12 @@ struct GuestVirtualAllocation {
 
 std::array<GuestThread, kMaxThreads> g_threads{};
 std::array<bool, kMaxTlsSlots> g_tls_allocated{};
-std::array<GuestVirtualAllocation, kMaxVirtualAllocations> g_virtual_allocations{};
-uint32_t g_virtual_4k_bottom = kGuestVirtual4kBase;
-uint32_t g_virtual_4k_top = kGuestVirtual4kEnd;
-uint32_t g_virtual_64k_bottom = kGuestVirtual64kBase;
-uint32_t g_virtual_64k_top = kGuestVirtual64kEnd;
+// Reservations by base address. They never overlap, so neighbours answer
+// every range question.
+std::map<uint32_t, GuestVirtualAllocation>& VirtualAllocations() {
+  static std::map<uint32_t, GuestVirtualAllocation> allocations;
+  return allocations;
+}
 uint32_t g_current_thread = 0;
 uint32_t g_scheduler_cursor = 0;
 uint32_t g_runtime_status = kStatusIdle;
@@ -211,7 +220,7 @@ bool AllocateThreadStack(uint32_t thread_index, uint32_t stack_size,
 }
 
 void ReleaseVirtualAllocations() {
-  for (auto& allocation : g_virtual_allocations) {
+  for (auto& [base, allocation] : VirtualAllocations()) {
     if (allocation.used && allocation.committed && allocation.base && allocation.size) {
       for (uint32_t address = allocation.base;
            uint64_t(address) < uint64_t(allocation.base) + allocation.size;
@@ -221,12 +230,8 @@ void ReleaseVirtualAllocations() {
         }
       }
     }
-    allocation = {};
   }
-  g_virtual_4k_bottom = kGuestVirtual4kBase;
-  g_virtual_4k_top = kGuestVirtual4kEnd;
-  g_virtual_64k_bottom = kGuestVirtual64kBase;
-  g_virtual_64k_top = kGuestVirtual64kEnd;
+  VirtualAllocations().clear();
 }
 
 void ResetRuntime() {
@@ -259,7 +264,7 @@ uint32_t CreateThread(uint32_t entry, uint32_t context, uint32_t stack_size,
   }
   stack_size = static_cast<uint32_t>(aligned64);
   for (uint32_t i = 0; i < kMaxThreads; ++i) {
-    if (i == kBrowserMainThreadReservedSlot) continue;
+    if (IsReservedStackSlot(i)) continue;
     auto& thread = g_threads[i];
     if (thread.used && thread.state != kThreadTerminated) continue;
     ReleaseThreadStack(thread);
@@ -491,44 +496,66 @@ bool VirtualRangesOverlap(uint32_t a_base, uint32_t a_size,
   return uint64_t(a_base) < b_end && uint64_t(b_base) < a_end;
 }
 
-bool VirtualRangeAvailable(uint32_t base, uint32_t size,
-                           const GuestVirtualAllocation* ignore = nullptr) {
+// The reservation with the highest base below `end`, or null.
+GuestVirtualAllocation* VirtualAllocationBelow(uint64_t end) {
+  auto& allocations = VirtualAllocations();
+  auto it = end > UINT32_MAX ? allocations.end() : allocations.lower_bound(uint32_t(end));
+  return it == allocations.begin() ? nullptr : &std::prev(it)->second;
+}
+
+bool VirtualRangeAvailable(uint32_t base, uint32_t size) {
   if (!size || uint64_t(base) + size > (uint64_t{1} << 32)) return false;
-  for (const auto& allocation : g_virtual_allocations) {
-    if (!allocation.used || &allocation == ignore) continue;
-    if (VirtualRangesOverlap(base, size, allocation.base, allocation.size)) return false;
-  }
-  return true;
+  const auto* below = VirtualAllocationBelow(uint64_t(base) + size);
+  return !below || !VirtualRangesOverlap(base, size, below->base, below->size);
 }
 
 GuestVirtualAllocation* FindVirtualAllocation(uint32_t base, uint32_t size) {
-  for (auto& allocation : g_virtual_allocations) {
-    if (allocation.used && allocation.base == base && allocation.size == size) {
-      return &allocation;
-    }
-  }
-  return nullptr;
+  auto it = VirtualAllocations().find(base);
+  return it != VirtualAllocations().end() && it->second.size == size ? &it->second : nullptr;
+}
+
+GuestVirtualAllocation* FindVirtualAllocationAt(uint32_t address) {
+  auto* below = VirtualAllocationBelow(uint64_t(address) + 1u);
+  return below && uint64_t(address) < uint64_t(below->base) + below->size ? below : nullptr;
 }
 
 GuestVirtualAllocation* FindContainingVirtualAllocation(uint32_t base,
                                                         uint32_t size,
                                                         uint32_t page_size) {
-  const uint64_t requested_end = uint64_t(base) + size;
-  for (auto& allocation : g_virtual_allocations) {
-    if (!allocation.used || allocation.page_size != page_size) continue;
-    const uint64_t allocation_end = uint64_t(allocation.base) + allocation.size;
-    if (base >= allocation.base && requested_end <= allocation_end) {
-      return &allocation;
-    }
-  }
-  return nullptr;
+  auto* allocation = FindVirtualAllocationAt(base);
+  if (!allocation || allocation->page_size != page_size) return nullptr;
+  return uint64_t(base) + size <= uint64_t(allocation->base) + allocation->size ? allocation
+                                                                                 : nullptr;
 }
 
-GuestVirtualAllocation* AcquireVirtualAllocationSlot() {
-  for (auto& allocation : g_virtual_allocations) {
-    if (!allocation.used) return &allocation;
+// Xenia BaseHeap::AllocRange: the lowest (or, for X_MEM_TOP_DOWN, highest)
+// free range. Released ranges are found again, so a title that allocates and
+// frees for hours does not run out of address space.
+uint32_t FindFreeVirtualRange(uint32_t low, uint32_t high, uint32_t size,
+                              uint32_t page_size, bool top_down) {
+  const uint32_t mask = ~(page_size - 1u);
+  if (size > high - low) return 0;
+  if (top_down) {
+    uint32_t candidate = (high - size) & mask;
+    while (candidate >= low) {
+      const auto* below = VirtualAllocationBelow(uint64_t(candidate) + size);
+      if (!below || uint64_t(below->base) + below->size <= candidate) return candidate;
+      if (below->base < size) return 0;
+      candidate = (below->base - size) & mask;
+    }
+    return 0;
   }
-  return nullptr;
+  uint64_t candidate = low;
+  auto it = VirtualAllocations().lower_bound(low);
+  if (it != VirtualAllocations().begin()) --it;
+  for (; it != VirtualAllocations().end(); ++it) {
+    const auto& allocation = it->second;
+    const uint64_t end = uint64_t(allocation.base) + allocation.size;
+    if (end <= candidate) continue;
+    if (allocation.base >= candidate + size) break;
+    candidate = (end + page_size - 1u) & uint64_t(mask);
+  }
+  return candidate + size <= high ? uint32_t(candidate) : 0u;
 }
 
 uint32_t SparseProtectionFromXPage(uint32_t protect) {
@@ -672,38 +699,18 @@ uint32_t NtAllocateVirtualMemory(uint32_t base_addr_ptr,
           !VirtualRangeAvailable(base, adjusted_size)) {
         return kXStatusNoMemory;
       }
-      allocation = AcquireVirtualAllocationSlot();
-      if (!allocation) return kXStatusNoMemory;
+      allocation = &VirtualAllocations()[base];
       *allocation = {true, false, base, adjusted_size, page_size, 0};
       created_reservation = true;
     }
     if (allocation->page_size != page_size) return kXStatusNoMemory;
   } else {
-    uint32_t* bottom = page_size == kGuestLargePageSize
-                           ? &g_virtual_64k_bottom
-                           : &g_virtual_4k_bottom;
-    uint32_t* top = page_size == kGuestLargePageSize
-                        ? &g_virtual_64k_top
-                        : &g_virtual_4k_top;
-    if (alloc_type & kXMemTopDown) {
-      if (*top < adjusted_size || *top - adjusted_size < *bottom) {
-        return kXStatusNoMemory;
-      }
-      base = (*top - adjusted_size) & ~(page_size - 1u);
-      if (base < *bottom || !VirtualRangeAvailable(base, adjusted_size)) {
-        return kXStatusNoMemory;
-      }
-      *top = base;
-    } else {
-      base = (*bottom + page_size - 1u) & ~(page_size - 1u);
-      if (uint64_t(base) + adjusted_size > *top ||
-          !VirtualRangeAvailable(base, adjusted_size)) {
-        return kXStatusNoMemory;
-      }
-      *bottom = base + adjusted_size;
-    }
-    allocation = AcquireVirtualAllocationSlot();
-    if (!allocation) return kXStatusNoMemory;
+    const bool large = page_size == kGuestLargePageSize;
+    base = FindFreeVirtualRange(large ? kGuestVirtual64kBase : kGuestVirtual4kBase,
+                                large ? kGuestVirtual64kEnd : kGuestVirtual4kEnd,
+                                adjusted_size, page_size, (alloc_type & kXMemTopDown) != 0);
+    if (!base) return kXStatusNoMemory;
+    allocation = &VirtualAllocations()[base];
     *allocation = {true, false, base, adjusted_size, page_size, 0};
     created_reservation = true;
   }
@@ -711,7 +718,7 @@ uint32_t NtAllocateVirtualMemory(uint32_t base_addr_ptr,
   if ((alloc_type & kXMemCommit) &&
       !CommitVirtualAllocationRange(allocation, base, adjusted_size,
                                     SparseProtectionFromXPage(protect_bits))) {
-    if (created_reservation && !allocation->committed) *allocation = {};
+    if (created_reservation && !allocation->committed) VirtualAllocations().erase(allocation->base);
     return kXStatusNoMemory;
   }
 
@@ -785,7 +792,7 @@ uint32_t NtProtectVirtualMemory(uint32_t base_addr_ptr,
       return kXStatusAccessDenied;
     }
   }
-  for (auto& allocation : g_virtual_allocations) {
+  for (auto& [allocation_base, allocation] : VirtualAllocations()) {
     if (allocation.used && allocation.base >= adjusted_base &&
         uint64_t(allocation.base) + allocation.size <= adjusted_end64) {
       allocation.protection = protection;
@@ -814,23 +821,7 @@ uint32_t NtFreeVirtualMemory(uint32_t base_addr_ptr,
   }
   if (!base_addr_value) return kXStatusMemoryNotAllocated;
 
-  GuestVirtualAllocation* allocation = nullptr;
-  for (auto& candidate : g_virtual_allocations) {
-    if (candidate.used && candidate.base == base_addr_value) {
-      allocation = &candidate;
-      break;
-    }
-  }
-  if (!allocation) {
-    for (auto& candidate : g_virtual_allocations) {
-      if (!candidate.used) continue;
-      const uint64_t end = uint64_t(candidate.base) + candidate.size;
-      if (base_addr_value >= candidate.base && uint64_t(base_addr_value) < end) {
-        allocation = &candidate;
-        break;
-      }
-    }
-  }
+  GuestVirtualAllocation* allocation = FindVirtualAllocationAt(base_addr_value);
   if (!allocation) {
     return IsGuestVirtualHeapAddress(base_addr_value)
                ? kXStatusUnsuccessful
@@ -871,7 +862,7 @@ uint32_t NtFreeVirtualMemory(uint32_t base_addr_ptr,
       !UnmapMappedVirtualRange(allocation->base, allocation->size)) {
     return kXStatusUnsuccessful;
   }
-  *allocation = {};
+  VirtualAllocations().erase(base_addr_value);
   if (!WriteGuestBe32(base_addr_ptr, base_addr_value) ||
       !WriteGuestBe32(region_size_ptr, released_size)) {
     return kXStatusInvalidParameter;
@@ -1169,13 +1160,16 @@ uint32_t r360_guest_thread_external(uint32_t handle) {
 R360_WASM_EXPORT("r360_guest_thread_find_by_kthread")
 uint32_t r360_guest_thread_find_by_kthread(uint32_t kthread) {
   if (!kthread) return 0;
+  // A finished thread's KTHREAD block may belong to a newer thread by now.
+  uint32_t finished = 0;
   for (uint32_t i = 0; i < render360::xenia_web::kMaxThreads; ++i) {
     const auto& thread = render360::xenia_web::g_threads[i];
-    if (thread.used && thread.kthread == kthread) {
-      return render360::xenia_web::ThreadHandleByIndex(i);
-    }
+    if (!thread.used || thread.kthread != kthread) continue;
+    const uint32_t handle = render360::xenia_web::ThreadHandleByIndex(i);
+    if (thread.state != render360::xenia_web::kThreadTerminated) return handle;
+    if (!finished) finished = handle;
   }
-  return 0;
+  return finished;
 }
 R360_WASM_EXPORT("r360_guest_thread_register_external")
 uint32_t r360_guest_thread_register_external(uint32_t entry,

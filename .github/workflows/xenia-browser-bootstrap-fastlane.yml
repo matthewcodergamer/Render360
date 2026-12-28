@@ -55,6 +55,13 @@ on:
       - 'render360-kernel-export-names.mjs'
       - 'tools/generate-kernel-export-tables.py'
       - 'test-xex-guest-mapper.mjs'
+      - 'test-guest-memory-release.mjs'
+      - 'test-gpu-texture-memory-limit.mjs'
+      - 'test-stfs-streaming-source.mjs'
+      - 'test-synthetic-title-boot.mjs'
+      - 'tests/support/synthetic-title.mjs'
+      - 'render360-stfs-browser-extractor.mjs'
+      - 'retail-xex-image-pipeline.mjs'
       - 'test-sparse-guest-memory.mjs'
       - 'test-braid-frame-history.mjs'
       - 'VERSION'
@@ -247,6 +254,16 @@ jobs:
 
       - name: Verify sparse guest page table
         run: timeout 90s node ./test-sparse-guest-memory.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
+
+      - name: Verify freed guest memory and GPU textures are released
+        run: |
+          timeout 90s node ./test-guest-memory-release.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
+          timeout 90s node ./test-gpu-texture-memory-limit.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
+
+      - name: Verify disc streaming, large executables and thread churn
+        run: |
+          timeout 90s node ./test-stfs-streaming-source.mjs
+          timeout 180s node ./test-synthetic-title-boot.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
 
       - name: Verify commercial-title PE staging growth
         run: timeout 90s node ./test-xex-guest-mapper.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm

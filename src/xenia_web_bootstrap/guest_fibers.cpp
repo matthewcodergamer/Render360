@@ -44,6 +44,7 @@ uint32_t r360_guest_thread_current();
 uint32_t r360_kernel_thread_wait(uint32_t thread, uint32_t field);
 uint32_t r360_guest_thread_kthread(uint32_t handle);
 uint32_t r360_guest_thread_set_current(uint32_t handle);
+uint32_t r360_guest_thread_state(uint32_t handle);
 uint32_t r360_guest_thread_runnable_list(uint32_t* out, uint32_t capacity);
 uint32_t r360_guest_thread_entry(uint32_t handle);
 uint32_t r360_guest_thread_context(uint32_t handle);
@@ -65,7 +66,7 @@ namespace {
 constexpr uint64_t kThreadReturnSentinel = 0xBCBCBCBCull;
 constexpr uint32_t kFiberCStackBytes = 2u * 1024u * 1024u;
 constexpr uint32_t kFiberAsyncifyBytes = 4u * 1024u * 1024u;
-constexpr uint32_t kMaxFibers = 32;
+constexpr uint32_t kMaxFibers = 64;
 // Xenia runs every guest thread on its own host thread, so they all advance
 // together. The fibers share one host thread: a guest thread that never
 // blocks (a frame loop polling a loader thread's progress) is preempted at a
@@ -116,6 +117,13 @@ bool g_in_interrupt = false;
 uint64_t g_host_slice_deadline_ms = 0;  // 0 = no browser time slicing
 bool g_host_yield = false;
 uint32_t g_host_yields = 0;
+// The running guest thread left because it needs file bytes the host reads
+// asynchronously (GuestFiberHostIoWait); g_host_io_ready is the host's answer.
+bool g_host_io_enabled = false;
+bool g_host_io_pending = false;
+bool g_host_io_ready = false;
+uint32_t g_host_io_waits = 0;
+uint32_t g_threads_started = 0;
 uint64_t g_quantum_start = 0;
 uint64_t g_run_start = 0;
 uint32_t g_preemptions = 0;
@@ -178,18 +186,33 @@ void SyncFibersWithThreads() {
     for (uint32_t k = 0; k < count; ++k) runnable |= handles[k] == g_fibers[i].thread;
     if (!runnable && g_fibers[i].state != kFiberRunning) {
       // A suspended thread keeps its fiber; a terminated one is done.
-      if (g_fibers[i].state == kFiberNew || g_fibers[i].state == kFiberDone) {
+      constexpr uint32_t kThreadTerminated = 4;
+      const uint32_t thread_state = r360_guest_thread_state(g_fibers[i].thread);
+      if (g_fibers[i].state == kFiberNew || !thread_state || thread_state == kThreadTerminated) {
         g_fibers[i].state = kFiberDone;
       }
     }
   }
-  for (uint32_t k = 0; k < count && g_fibers.size() < kMaxFibers; ++k) {
+  for (uint32_t k = 0; k < count; ++k) {
     bool known = false;
     for (const auto& fiber : g_fibers) known |= fiber.thread == handles[k];
     if (known) continue;
-    Fiber fiber;
-    fiber.thread = handles[k];
-    g_fibers.push_back(std::move(fiber));
+    // A new thread takes over a finished one's fiber with its stack and
+    // Asyncify buffer: streaming titles start threads for as long as they run.
+    // Not the current one: the finishing thread is still on that stack.
+    size_t slot = 1;
+    while (slot < g_fibers.size() && (g_fibers[slot].state != kFiberDone || slot == g_current)) {
+      ++slot;
+    }
+    if (slot == g_fibers.size()) {
+      if (slot >= kMaxFibers) return;
+      g_fibers.emplace_back();
+    }
+    Fiber fresh;
+    fresh.thread = handles[k];
+    fresh.c_stack = g_fibers[slot].c_stack;
+    fresh.asyncify = g_fibers[slot].asyncify;
+    g_fibers[slot] = std::move(fresh);
   }
 }
 
@@ -654,6 +677,33 @@ void GuestFiberHostYieldIfDue() {
 #endif
 }
 
+// The kernel needs file bytes that the host can only read asynchronously (a
+// File in the page). Unwinds to the host, which reads them and answers with
+// r360_fiber_complete_host_io, and resumes here: true when the bytes are there
+// now, false when they cannot be had (or the host has no asynchronous reads,
+// where the caller stops at its would-block boundary as before).
+bool GuestFiberHostIoWait() {
+#if defined(__wasm__)
+  if (g_rewinding) {
+    g_rewinding = false;
+    g_force_fail = false;
+    r360_asyncify_stop_rewind();
+    const bool ready = g_host_io_ready;
+    g_host_io_ready = false;
+    return ready;
+  }
+  if (!g_enabled || !g_host_io_enabled || g_in_interrupt || g_current >= g_fibers.size() ||
+      !EnsureFiberMemory(g_fibers[g_current], false)) {
+    return false;
+  }
+  g_host_io_pending = true;
+  g_host_io_ready = false;
+  ++g_host_io_waits;
+  SwitchTo(g_current, kFiberReady, 4u);
+#endif
+  return false;  // unwinding; the value is not observed
+}
+
 bool RunGuestInterrupt(uint32_t address, uint32_t r3, uint32_t r4,
                        uint32_t stack_top, uint32_t pcr) {
 #if defined(R360_FIBER_SWITCHING)
@@ -706,6 +756,11 @@ uint32_t r360_fiber_reset(uint32_t enable) {
   rx::g_host_slice_deadline_ms = 0;
   rx::g_host_yield = false;
   rx::g_host_yields = 0;
+  rx::g_host_io_enabled = false;
+  rx::g_host_io_pending = false;
+  rx::g_host_io_ready = false;
+  rx::g_host_io_waits = 0;
+  rx::g_threads_started = 0;
   rx::g_quantum_start = rx::g_run_start = rx::HIRTotalInstructions();
   rx::g_preemptions = 0;
   rx::g_enabled = enable != 0;
@@ -742,6 +797,24 @@ uint32_t r360_fiber_take_host_yield() {
   return yielded ? 1u : 0u;
 }
 uint32_t r360_fiber_host_yields() { return rx::g_host_yields; }
+// The driver can read files for the guest asynchronously (GuestFiberHostIoWait).
+uint32_t r360_fiber_set_host_io(uint32_t enable) {
+  rx::g_host_io_enabled = enable != 0;
+  return enable;
+}
+// 1 when the last unwind waits for the file bytes r360_vfs_host_io_* name
+// (consumed by this call); answer with r360_fiber_complete_host_io.
+uint32_t r360_fiber_take_host_io() {
+  const bool pending = rx::g_host_io_pending;
+  rx::g_host_io_pending = false;
+  return pending ? 1u : 0u;
+}
+uint32_t r360_fiber_complete_host_io(uint32_t ready) {
+  rx::g_host_io_ready = ready != 0;
+  return ready;
+}
+uint32_t r360_fiber_host_io_waits() { return rx::g_host_io_waits; }
+uint32_t r360_fiber_threads_started() { return rx::g_threads_started; }
 uint32_t r360_fiber_preemptions() { return rx::g_preemptions; }
 __attribute__((used, export_name("r360_fiber_idle_ms")))
 double r360_fiber_idle_ms() { return double(rx::g_idle_ns) / 1e6; }
@@ -832,6 +905,7 @@ uint32_t r360_fiber_entry() {
   if (rx::g_current == 0 || rx::g_current >= rx::g_fibers.size()) return 0;
   const uint32_t handle = rx::g_fibers[rx::g_current].thread;
   const uint32_t entry = r360_guest_thread_entry(handle);
+  ++rx::g_threads_started;
   std::fprintf(stderr, "R360_FIBER_START fiber=%u thread=0x%08X entry=0x%08X minstr=%llu\n", rx::g_current,
                handle, entry, static_cast<unsigned long long>(rx::HIRTotalInstructions() / 1000000ull));
   rx::ResetHIRCorrectnessInitialState();

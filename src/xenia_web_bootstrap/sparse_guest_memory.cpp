@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -102,11 +103,33 @@ void ZeroFlatPages(uint32_t address, uint32_t page_count) {
 }
 #endif
 
-struct Backing {
-  // Browser build: the backing's own pages. Native flat build: unused (every
-  // guest page has its fixed host address), only page_count matters.
-  std::vector<std::array<uint8_t, kPageSize>> pages;
+// Browser build: guest pages are demand-zero, as the console's and every OS's
+// are. A backing page costs no host memory until the guest first writes it;
+// until then every alias reads kZeroPage. Host memory comes in granules of
+// kGranulePages pages, and a granule is freed once nothing maps its pages.
+constexpr uint32_t kGranulePages = 16;
+constexpr uint32_t kGranuleBytes = kGranulePages * kPageSize;
+#if !defined(R360_FLAT_GUEST_MEMORY)
+alignas(16) const uint8_t kZeroPage[kPageSize] = {};
+#endif
+
+// One MapSparseGuestMemory call: which virtual pages alias which backing
+// pages, so a page's first write can repoint all of its aliases.
+struct BackingView {
+  uint32_t virtual_page = 0;
+  uint32_t backing_page = 0;
   uint32_t page_count = 0;
+};
+
+struct Backing {
+  // Browser build: host memory per granule, null while demand-zero. Native
+  // flat build: unused (every guest page has its fixed host address), only
+  // page_count matters.
+  std::vector<uint8_t*> granules;
+  std::vector<uint8_t> references;  // virtual aliases of each page
+  std::vector<BackingView> views;
+  uint32_t mapped_pages = 0;        // page-table entries pointing here
+  uint32_t page_count = 0;          // 0: the id is free for reuse
   // Number of executable virtual aliases of each backing page. Sized once at
   // allocation so page-table entries can hold stable pointers into it.
   std::vector<uint32_t> executable_aliases;
@@ -118,6 +141,10 @@ struct Backing {
 // code takes the helper path for any store to a page whose word is non-zero,
 // so a watched page costs one slow store, as a Xenia write-watch fault does.
 constexpr uint32_t kGpuWatchBit = 0x80000000u;
+// Bit 30: the page has never been written (demand-zero). It also sends the
+// first store through the helper path, which gives the page its host memory.
+constexpr uint32_t kDemandZeroBit = 0x40000000u;
+constexpr uint32_t kAliasCountMask = 0x3FFFFFFFu;
 
 // One guest virtual page. `host` is null for unmapped pages. Every emulated
 // load/store resolves through this entry, so it holds the host byte pointer
@@ -141,6 +168,11 @@ constexpr uint32_t kDirectoryShift = kPageShift + kTableBits;
 constexpr uint32_t kDirectoryEntries = 1u << (32u - kDirectoryShift);
 
 std::vector<Backing> g_backings;
+std::vector<uint32_t> g_free_backing_ids;
+uint32_t g_committed_granules = 0;  // host memory in use by guest pages
+// First GPU generation of a new backing: never one an earlier backing of the
+// same guest page had, so a GPU copy of the old page is not taken as valid.
+uint32_t g_gpu_generation_seed = 1;
 std::array<PageEntry*, kDirectoryEntries> g_page_directory{};
 // Generated guest code (hir_wasm_jit.cpp) walks this table inline. The
 // native build has no wasm JIT and 64-bit host pointers.
@@ -230,7 +262,7 @@ void AddExecutableAlias(const PageEntry& entry, uint32_t virtual_page) {
 }
 
 void RemoveExecutableAlias(const PageEntry& entry, uint32_t virtual_page) {
-  if (*entry.executable_aliases & ~kGpuWatchBit) --*entry.executable_aliases;
+  if (*entry.executable_aliases & kAliasCountMask) --*entry.executable_aliases;
   auto it = g_executable_aliases.find(
       std::make_pair(entry.backing_id, entry.backing_page));
   if (it == g_executable_aliases.end()) return;
@@ -257,6 +289,102 @@ void InvalidateExecutableAliases(uint32_t backing_id, uint32_t backing_page) {
                                                  kPageSize);
   }
 }
+
+#if !defined(R360_FLAT_GUEST_MEMORY)
+// Points every live alias of backing pages [first, first + count) at `host`
+// (one page after the other), or at the zero page when `host` is null.
+void RepointAliases(uint32_t backing_id, const Backing& backing, uint32_t first,
+                    uint32_t count, uint8_t* host) {
+  for (const BackingView& view : backing.views) {
+    const uint32_t begin = first > view.backing_page ? first : view.backing_page;
+    const uint32_t view_end = view.backing_page + view.page_count;
+    const uint32_t end = first + count < view_end ? first + count : view_end;
+    for (uint32_t page = begin; page < end; ++page) {
+      PageEntry* entry = LookupPage(view.virtual_page + (page - view.backing_page));
+      // Part of a view may have been unmapped and mapped to something else.
+      if (!entry || entry->backing_id != backing_id || entry->backing_page != page) continue;
+      entry->host = host ? host + size_t(page - first) * kPageSize
+                         : const_cast<uint8_t*>(kZeroPage);
+    }
+  }
+}
+
+// First write to a demand-zero page: gives its granule zeroed host memory.
+bool CommitPage(const PageEntry& entry) {
+  const uint32_t backing_id = entry.backing_id;
+  Backing* backing = GetBacking(backing_id);
+  if (!backing) return false;
+  const uint32_t granule = entry.backing_page / kGranulePages;
+  const uint32_t first = granule * kGranulePages;
+  const uint32_t left = backing->page_count - first;
+  const uint32_t count = left < kGranulePages ? left : kGranulePages;
+  uint8_t*& memory = backing->granules[granule];
+  if (!memory) {
+    memory = static_cast<uint8_t*>(std::calloc(1, size_t(count) * kPageSize));
+    if (!memory) return false;
+    ++g_committed_granules;
+  }
+  for (uint32_t page = first; page < first + count; ++page) {
+    backing->executable_aliases[page] &= ~kDemandZeroBit;
+  }
+  RepointAliases(backing_id, *backing, first, count, memory);
+  return true;
+}
+
+// Drops a granule's contents: its pages read zeros again and use no memory.
+void DiscardGranule(uint32_t backing_id, Backing& backing, uint32_t granule) {
+  uint8_t*& memory = backing.granules[granule];
+  if (!memory) return;
+  const uint32_t first = granule * kGranulePages;
+  const uint32_t left = backing.page_count - first;
+  const uint32_t count = left < kGranulePages ? left : kGranulePages;
+  for (uint32_t page = first; page < first + count; ++page) {
+    backing.executable_aliases[page] |= kDemandZeroBit;
+  }
+  RepointAliases(backing_id, backing, first, count, nullptr);
+  std::free(memory);
+  memory = nullptr;
+  --g_committed_granules;
+}
+
+// A page lost an alias: frees its granule with the last alias of its pages,
+// and the whole backing (and its id) with the last alias of all.
+void ReleaseBackingPage(uint32_t backing_id, uint32_t page) {
+  Backing* backing = GetBacking(backing_id);
+  if (!backing || !backing->mapped_pages) return;
+  if (backing->references[page]) --backing->references[page];
+  if (--backing->mapped_pages == 0) {
+    for (uint8_t* memory : backing->granules) {
+      if (!memory) continue;
+      std::free(memory);
+      --g_committed_granules;
+    }
+    for (const uint32_t generation : backing->gpu_generation) {
+      if (generation >= g_gpu_generation_seed) g_gpu_generation_seed = generation + 1u;
+    }
+    if (!g_gpu_generation_seed) g_gpu_generation_seed = 1;
+    *backing = Backing{};
+    g_free_backing_ids.push_back(backing_id);
+    return;
+  }
+  if (backing->references[page]) return;
+  const uint32_t granule = page / kGranulePages;
+  if (!backing->granules[granule]) return;
+  const uint32_t first = granule * kGranulePages;
+  const uint32_t left = backing->page_count - first;
+  const uint32_t count = left < kGranulePages ? left : kGranulePages;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (backing->references[first + i]) return;
+  }
+  DiscardGranule(backing_id, *backing, granule);
+}
+
+inline bool EnsureCommitted(const PageEntry& entry) {
+  return !(*entry.executable_aliases & kDemandZeroBit) || CommitPage(entry);
+}
+#else
+inline bool EnsureCommitted(const PageEntry&) { return true; }
+#endif
 
 // Validates [address, address + size) page by page, faulting at the first
 // unmapped/protected page (at `address` for the first page, otherwise at the
@@ -329,6 +457,13 @@ void ResetSparseGuestMemory() {
     table = nullptr;
   }
   g_mapped_pages = 0;
+#if !defined(R360_FLAT_GUEST_MEMORY)
+  for (Backing& backing : g_backings) {
+    for (uint8_t* memory : backing.granules) std::free(memory);
+  }
+#endif
+  g_committed_granules = 0;
+  g_free_backing_ids.clear();
   g_backings.clear();
 #if defined(R360_FLAT_GUEST_MEMORY)
   if (g_flat_base) CreateFlatGuestMemory();
@@ -354,12 +489,21 @@ uint32_t AllocateSparseGuestBacking(uint32_t page_count) {
     Fault(0, kFaultInvalidArgument);
     return 0;
   }
-#else
-  // resize() value-initializes: every page starts zero-filled.
-  backing.pages.resize(page_count);
-#endif
   backing.executable_aliases.resize(page_count);
   backing.gpu_generation.assign(page_count, 1u);
+#else
+  // No host memory yet: every page reads zeros until its first write.
+  backing.granules.assign((page_count + kGranulePages - 1u) / kGranulePages, nullptr);
+  backing.references.assign(page_count, 0);
+  backing.executable_aliases.assign(page_count, kDemandZeroBit);
+  backing.gpu_generation.assign(page_count, g_gpu_generation_seed);
+  if (!g_free_backing_ids.empty()) {
+    const uint32_t id = g_free_backing_ids.back();
+    g_free_backing_ids.pop_back();
+    g_backings[id - 1u] = std::move(backing);
+    return id;
+  }
+#endif
   g_backings.push_back(std::move(backing));
   return static_cast<uint32_t>(g_backings.size());
 }
@@ -392,7 +536,11 @@ bool MapSparseGuestMemory(uint32_t virtual_address, uint32_t page_count,
     // physical view; the C0 / E0 views of the same pages alias it.
     if (((first_page + i) << kPageShift) < 0xC0000000u) std::memset(entry->host, 0, kPageSize);
 #else
-    entry->host = backing->pages[backing_page].data();
+    uint8_t* const memory = backing->granules[backing_page / kGranulePages];
+    entry->host = memory ? memory + size_t(backing_page % kGranulePages) * kPageSize
+                         : const_cast<uint8_t*>(kZeroPage);
+    ++backing->references[backing_page];
+    ++backing->mapped_pages;
 #endif
     entry->executable_aliases = &backing->executable_aliases[backing_page];
     entry->backing_id = backing_id;
@@ -401,6 +549,9 @@ bool MapSparseGuestMemory(uint32_t virtual_address, uint32_t page_count,
     ++g_mapped_pages;
     if (protection & kGuestExecute) AddExecutableAlias(*entry, first_page + i);
   }
+#if !defined(R360_FLAT_GUEST_MEMORY)
+  backing->views.push_back({first_page, backing_page_offset, page_count});
+#endif
   return true;
 }
 
@@ -469,7 +620,13 @@ bool UnmapSparseGuestMemory(uint32_t virtual_address, uint32_t page_count) {
     // (the next allocation there must read zeros).
     if (((first_page + i) << kPageShift) < 0xA0000000u) ZeroFlatPages((first_page + i) << kPageShift, 1);
 #endif
+#if defined(R360_FLAT_GUEST_MEMORY)
     entry = PageEntry{};
+#else
+    const uint32_t backing_id = entry.backing_id, backing_page = entry.backing_page;
+    entry = PageEntry{};
+    ReleaseBackingPage(backing_id, backing_page);
+#endif
     --g_mapped_pages;
   }
   return true;
@@ -538,10 +695,11 @@ bool WriteSparseGuestMemory(uint32_t virtual_address, const void* data,
     if (!(entry->protection & kGuestWrite)) {
       return Fault(virtual_address, kFaultWriteProtection);
     }
+    if (!EnsureCommitted(*entry)) return Fault(virtual_address, kFaultInvalidArgument);
     std::memcpy(entry->host + offset, data, size);
     if (const uint32_t aliases = *entry->executable_aliases) {
       if (aliases & kGpuWatchBit) GpuWatchHit(*entry);
-      if (aliases & ~kGpuWatchBit) {
+      if (aliases & kAliasCountMask) {
         InvalidateExecutableAliases(entry->backing_id, entry->backing_page);
       }
     }
@@ -560,9 +718,10 @@ bool WriteSparseGuestMemory(uint32_t virtual_address, const void* data,
                                ? remaining
                                : kPageSize - page_offset;
     const PageEntry* entry = LookupPage(address >> kPageShift);
+    if (!EnsureCommitted(*entry)) return Fault(address, kFaultInvalidArgument);
     std::memcpy(entry->host + page_offset, src, chunk);
     if (*entry->executable_aliases & kGpuWatchBit) GpuWatchHit(*entry);
-    if (*entry->executable_aliases & ~kGpuWatchBit) {
+    if (*entry->executable_aliases & kAliasCountMask) {
       const std::pair<uint32_t, uint32_t> key{entry->backing_id,
                                               entry->backing_page};
       bool seen = false;
@@ -580,6 +739,59 @@ bool WriteSparseGuestMemory(uint32_t virtual_address, const void* data,
   }
   for (const auto& [backing_id, backing_page] : touched_executable) {
     InvalidateExecutableAliases(backing_id, backing_page);
+  }
+  return true;
+}
+
+bool ZeroSparseGuestMemory(uint32_t virtual_address, uint32_t size) {
+  static const uint8_t zeros[kPageSize] = {};
+  ClearFault();
+  if (!size) return true;
+  if (!ValidateSpan(virtual_address, size, kGuestWrite, kFaultWriteProtection)) return false;
+  const uint64_t end = uint64_t(virtual_address) + size;
+  uint64_t address = virtual_address;
+  while (address < end) {
+    const uint32_t page_offset = uint32_t(address) & kPageMask;
+    const uint32_t chunk = uint32_t(end - address < kPageSize - page_offset
+                                        ? end - address : kPageSize - page_offset);
+#if !defined(R360_FLAT_GUEST_MEMORY)
+    if (chunk == kPageSize) {
+      const PageEntry& entry = *LookupPage(uint32_t(address >> kPageShift));
+      // Never written by the CPU: already zero. The GPU may still hold
+      // contents it resolved there, which this clear replaces.
+      if (*entry.executable_aliases & kDemandZeroBit) {
+        if (*entry.executable_aliases & kGpuWatchBit) GpuWatchHit(entry);
+        address += chunk;
+        continue;
+      }
+      // A whole granule of plain pages: give its memory back instead of
+      // clearing it (a title that frees and reallocates big blocks would
+      // otherwise keep the peak of everything it ever touched).
+      Backing& backing = *GetBacking(entry.backing_id);
+      const uint32_t first = entry.backing_page;
+      const uint32_t left = backing.page_count - first;
+      const uint32_t pages = left < kGranulePages ? left : kGranulePages;
+      if (first % kGranulePages == 0 && end - address >= uint64_t(pages) * kPageSize) {
+        bool whole = true;
+        for (uint32_t i = 0; i < pages && whole; ++i) {
+          const PageEntry* page = LookupPage(uint32_t(address >> kPageShift) + i);
+          whole = page->backing_id == entry.backing_id && page->backing_page == first + i &&
+                  !(*page->executable_aliases & kAliasCountMask);
+        }
+        if (whole) {
+          for (uint32_t i = 0; i < pages; ++i) {
+            const PageEntry& page = *LookupPage(uint32_t(address >> kPageShift) + i);
+            if (*page.executable_aliases & kGpuWatchBit) GpuWatchHit(page);
+          }
+          DiscardGranule(entry.backing_id, backing, first / kGranulePages);
+          address += uint64_t(pages) * kPageSize;
+          continue;
+        }
+      }
+    }
+#endif
+    if (!WriteSparseGuestMemory(uint32_t(address), zeros, chunk)) return false;
+    address += chunk;
   }
   return true;
 }
@@ -611,6 +823,14 @@ uint32_t SparseGuestBackingPageCount() {
   uint64_t total = 0;
   for (const auto& backing : g_backings) total += backing.page_count;
   return total > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(total);
+}
+
+uint32_t SparseGuestCommittedKilobytes() {
+#if defined(R360_FLAT_GUEST_MEMORY)
+  return SparseGuestBackingPageCount() * (kPageSize / 1024u);
+#else
+  return g_committed_granules * (kGranuleBytes / 1024u);
+#endif
 }
 
 uint32_t SparseGuestLastFaultAddress() { return g_last_fault_address; }
@@ -720,6 +940,12 @@ uint32_t r360_sparse_guest_memory_mapped_pages() {
 }
 uint32_t r360_sparse_guest_memory_backing_pages() {
   return render360::xenia_web::SparseGuestBackingPageCount();
+}
+uint32_t r360_sparse_guest_memory_committed_kb() {
+  return render360::xenia_web::SparseGuestCommittedKilobytes();
+}
+uint32_t r360_sparse_guest_memory_zero(uint32_t virtual_address, uint32_t size) {
+  return render360::xenia_web::ZeroSparseGuestMemory(virtual_address, size) ? 1u : 0u;
 }
 uint32_t r360_sparse_guest_memory_last_fault_address() {
   return render360::xenia_web::SparseGuestLastFaultAddress();

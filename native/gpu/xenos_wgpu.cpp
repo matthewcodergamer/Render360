@@ -31,7 +31,8 @@ namespace {
 constexpr uint32_t GPU_STREAM_UPLOAD = 1, GPU_STREAM_SHADER = 2, GPU_STREAM_PIPELINE = 3,
                    GPU_STREAM_RENDER_TARGETS = 4, GPU_STREAM_DRAW = 5, GPU_STREAM_SWAP = 6,
                    GPU_STREAM_LOAD_SHADER = 7, GPU_STREAM_TEXTURE = 8, GPU_STREAM_TEXTURE_LOAD = 9,
-                   GPU_STREAM_EDRAM_DUMP = 10, GPU_STREAM_RESOLVE = 11, GPU_STREAM_CLEAR = 12;
+                   GPU_STREAM_EDRAM_DUMP = 10, GPU_STREAM_RESOLVE = 11, GPU_STREAM_CLEAR = 12,
+                   GPU_STREAM_TEXTURE_DESTROY = 13;
 constexpr uint32_t EDRAM_TILES = 2048, EDRAM_TILE_DWORDS = 80 * 16;
 constexpr uint64_t SHARED_MEMORY_BYTES = 512ull * 1024 * 1024;  // Xenia SharedMemory::kBufferSize
 constexpr uint64_t STAGING_BYTES = 16ull * 1024 * 1024;
@@ -800,6 +801,7 @@ class BackendImpl final : public Backend {
         case GPU_STREAM_LOAD_SHADER: DefineLoadShader(p, n); break;
         case GPU_STREAM_TEXTURE: DefineTexture(p); break;
         case GPU_STREAM_TEXTURE_LOAD: LoadTexture(p, n); break;
+        case GPU_STREAM_TEXTURE_DESTROY: DestroyTexture(p[0]); break;
         default:
           NoteError("unknown GPU stream op " + std::to_string(op));
           return;
@@ -1493,6 +1495,21 @@ class BackendImpl final : public Backend {
       entry.pipeline = nullptr;
     }
     load_shaders_[index] = entry;
+  }
+
+  // The core's texture cache evicted it (memory limits). Submitted first: a
+  // destroyed texture may not appear in commands submitted later.
+  void DestroyTexture(uint32_t id) {
+    auto it = textures_.find(id);
+    if (it == textures_.end()) return;
+    Submit();
+    if (front_ == &it->second) front_ = nullptr;
+    for (auto& [k, bg] : texture_groups_) wgpuBindGroupRelease(bg);
+    texture_groups_.clear();
+    for (auto& [dimension, view] : it->second.views) wgpuTextureViewRelease(view);
+    wgpuTextureDestroy(it->second.texture);
+    wgpuTextureRelease(it->second.texture);
+    textures_.erase(it);
   }
 
   void DefineTexture(const uint32_t* p) {

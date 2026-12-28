@@ -15,6 +15,7 @@ export const GPU_STREAM_TEXTURE_LOAD=9;
 export const GPU_STREAM_EDRAM_DUMP=10;
 export const GPU_STREAM_RESOLVE=11;
 export const GPU_STREAM_CLEAR=12;
+export const GPU_STREAM_TEXTURE_DESTROY=13;
 
 const EDRAM_TILES=2048,EDRAM_TILE_DWORDS=80*16;
 // xenos::IsColorRenderTargetFormat64bpp.
@@ -169,6 +170,7 @@ export class XenosWebGpuBackend{
       else if(op===GPU_STREAM_LOAD_SHADER)this.defineLoadShader(p);
       else if(op===GPU_STREAM_TEXTURE)this.defineTexture(p);
       else if(op===GPU_STREAM_TEXTURE_LOAD)this.loadTexture(p);
+      else if(op===GPU_STREAM_TEXTURE_DESTROY)this.destroyTexture(p[0]);
       else throw new Error(`Render360 GPU stream: unknown op ${op} at word ${i}`);
       i+=1+n;
     }
@@ -496,6 +498,19 @@ export class XenosWebGpuBackend{
     this.textures.set(id,{id,texture,views,format,dimension,width,height});
     this.textureGroups.clear();
     this.stats.textures++;
+  }
+
+  // Texture destroy op: the core's cache evicted it (memory limits).
+  destroyTexture(id){
+    const t=this.textures.get(id);
+    if(!t)return;
+    // A destroyed texture may not appear in commands submitted later.
+    if(this.encoder)this.submit();
+    if(this.frontTexture===t)this.frontTexture=null;
+    t.texture.destroy();
+    this.textures.delete(id);
+    this.textureGroups.clear();
+    this.stats.texturesDestroyed=(this.stats.texturesDestroyed||0)+1;
   }
 
   // Texture load op: Xenia's load shader dispatches into a scratch buffer

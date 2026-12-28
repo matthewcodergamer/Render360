@@ -45,8 +45,13 @@ function isShellAsset(request){
   const pathname=new URL(request.url).pathname.toLowerCase();
   return /\.(?:css|svg|webmanifest|png|jpg|jpeg|webp)$/.test(pathname);
 }
-async function networkFirstNoStore(request){
-  return fetch(new Request(request,{cache:'no-store'}));
+async function networkRevalidated(request){
+  // 'no-cache' always asks the server and reuses the stored bytes only when it
+  // answers "not modified", so a new build is never missed and an unchanged
+  // one is not downloaded again on every launch. An explicit 'reload' or
+  // 'no-store' request is passed on as it is.
+  const cache=request.cache==='reload'||request.cache==='no-store'?request.cache:'no-cache';
+  return fetch(new Request(request,{cache}));
 }
 async function shellAsset(request){
   const cache=await caches.open(SHELL_CACHE);
@@ -80,6 +85,6 @@ self.addEventListener('fetch',event=>{
   const request=event.request;
   if(request.method!=='GET'||!sameOrigin(request))return;
   if(request.mode==='navigate'){event.respondWith(navigation(event));return;}
-  if(isMutableRuntime(request)){event.respondWith(networkFirstNoStore(request));return;}
+  if(isMutableRuntime(request)){event.respondWith(networkRevalidated(request));return;}
   if(isShellAsset(request))event.respondWith(shellAsset(request));
 });

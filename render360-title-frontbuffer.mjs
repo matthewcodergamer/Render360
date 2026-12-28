@@ -31,7 +31,10 @@ export function hasTitleFrontbufferSnapshot(bootstrap){
   return !!e&&!!e.memory&&SNAPSHOT_EXPORTS.every(n=>typeof pick(e,n)==='function');
 }
 
-export function captureTitleFrontbuffer({bootstrap}={}){
+// `view`: `rgba` points into wasm memory instead of being a copy (3.6 MB for a
+// 720p frame). Only for a frame drawn at once: the next guest instruction may
+// overwrite it, and growing the memory detaches it.
+export function captureTitleFrontbuffer({bootstrap,view=false}={}){
   if(!bootstrap?.exports)throw new TypeError('Xenia bootstrap required');
   if(!hasTitleFrontbufferSnapshot(bootstrap))return {available:false,captured:false,realTitleFrameReady:false,reason:'frontbuffer-snapshot-not-exported'};
   const e=bootstrap.exports,f=n=>pick(e,n);
@@ -45,7 +48,7 @@ export function captureTitleFrontbuffer({bootstrap}={}){
   const height=f('r360_xenos_frontbuffer_snapshot_height')()>>>0;
   if(!ptr||!width||!height||size!==width*height*4)throw new Error(`invalid real title frontbuffer snapshot ptr=${ptr} size=${size} dimensions=${width}x${height}`);
   if(ptr+size>e.memory.buffer.byteLength)throw new RangeError('real title frontbuffer snapshot exceeds WASM memory');
-  const rgba=new Uint8Array(e.memory.buffer,ptr,size).slice();
+  const pixels=new Uint8Array(e.memory.buffer,ptr,size),rgba=view?pixels:pixels.slice();
   return {
     available:true,captured:true,realTitleFrameReady:true,status,reason,
     ptr,size,width,height,rgba,

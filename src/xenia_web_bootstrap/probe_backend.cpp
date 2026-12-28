@@ -351,6 +351,12 @@ std::unordered_map<uint64_t, CachedTranslation, TranslationKeyHash> g_translatio
 // interpreter-only runs still translate afresh.
 std::unordered_map<uint64_t, CachedTranslation, TranslationKeyHash> g_compiled_only_cache;
 constexpr size_t kCompiledOnlyCacheLimit = 65536;
+// Entries still pinned when the caches were reset: a run in progress keeps
+// using its entry, but no later lookup may find it. Without this, a run cut
+// short by a trap left its translation in the cache for the next title's code
+// at the same address.
+std::vector<std::unordered_map<uint64_t, CachedTranslation, TranslationKeyHash>::node_type>
+    g_detached_translations;
 uint64_t g_compiled_only_hits = 0;
 // Any insert into or erase from either cache map.
 uint32_t g_cache_epoch = 1;
@@ -514,6 +520,9 @@ CachedTranslation* LookupTranslationSlow(uint64_t key, bool need_builder) {
 // deferred runs guest code inside Assemble.
 R360_FIBER_LOCAL bool g_defer_first_run = false;     // DefineOrRunCached is translating
 R360_FIBER_LOCAL bool g_deferred_first_run = false;  // Assemble skipped the run
+// The same for a guest thread's top-level function (DefineTopLevelCached):
+// a thread whose start routine is itself the loop runs it exactly once.
+R360_FIBER_LOCAL bool g_defer_top_level_run = false;
 bool CanRetainTranslatedBuilder() {
   if (!g_retain_pending) return false;
   auto it = g_translation_cache.find(g_retain_key);
@@ -542,11 +551,33 @@ bool ExecuteCachedTranslation(CachedTranslation& entry, bool count_hit = true) {
   return result.supported && result.reached_return_boundary;
 }
 
+// Runs a cached translation as ProbeAssembler::Assemble runs a top-level one:
+// the outcome goes to the probe telemetry.
+void ExecuteTopLevelTranslation(CachedTranslation& entry, xe::Memory* memory) {
+  ++entry.pins;
+  NoteTrapPhase(kTrapPhaseExecute, entry.begin);
+  JitSetCandidate(entry.builder.get(), &entry.jit);
+  const HIRCorrectnessResult correctness =
+      ExecuteHIRCorrectnessProbe(entry.builder.get(), memory);
+  --entry.pins;
+  g_probe_telemetry.hir_blocks = entry.hir_blocks;
+  g_probe_telemetry.hir_instructions = entry.hir_instructions;
+  g_probe_telemetry.last_guest_address = entry.begin;
+  g_probe_telemetry.correctness_instructions = correctness.instructions_executed;
+  g_probe_telemetry.correctness_r3 = correctness.r3;
+  g_probe_telemetry.correctness_status =
+      !correctness.supported ? 1u : (!correctness.reached_return_boundary ? 2u : 3u);
+  g_probe_telemetry.correctness_blocker_kind = correctness.blocker_kind;
+  g_probe_telemetry.correctness_blocker_opcode = correctness.blocker_opcode;
+  g_probe_telemetry.correctness_blocker_address = correctness.blocker_address;
+}
+
 // DefineFunction (translate + execute), or the cached translation of the same
 // function. The interior entry and provenance mode are applied by the caller.
 bool DefineOrRunCached(xe::cpu::ppc::PPCFrontend* frontend,
                        xe::cpu::GuestFunction* function, uint64_t key,
-                       bool need_builder = false) {
+                       bool need_builder = false,
+                       xe::Memory* top_level_memory = nullptr) {
   if (CachedTranslation* cached = LookupTranslation(key, need_builder)) {
     return ExecuteCachedTranslation(*cached);
   }
@@ -559,10 +590,13 @@ bool DefineOrRunCached(xe::cpu::ppc::PPCFrontend* frontend,
   g_retain_begin = function->address();
   g_retain_end = function->end_address();
   const bool saved_defer = g_defer_first_run;
+  const bool saved_defer_top = g_defer_top_level_run;
   g_defer_first_run = true;
+  g_defer_top_level_run = top_level_memory != nullptr;
   g_deferred_first_run = false;
   bool ok = frontend->DefineFunction(function, 0);
   g_defer_first_run = saved_defer;
+  g_defer_top_level_run = saved_defer_top;
   if (g_deferred_first_run) {
     g_deferred_first_run = false;
     // RetainTranslatedBuilder pinned the entry so nothing evicted it.
@@ -571,7 +605,11 @@ bool DefineOrRunCached(xe::cpu::ppc::PPCFrontend* frontend,
       ok = false;
     } else {
       --it->second.pins;
-      ok = ExecuteCachedTranslation(it->second, false);
+      if (top_level_memory) {
+        ExecuteTopLevelTranslation(it->second, top_level_memory);
+      } else {
+        ok = ExecuteCachedTranslation(it->second, false);
+      }
     }
   }
   if (g_retain_pending) NoteCacheMiss(key, ok ? 4u : 5u);  // not retained
@@ -986,14 +1024,23 @@ void RetainTranslatedBuilder(std::unique_ptr<xe::cpu::hir::HIRBuilder> builder) 
 }
 void ResetTranslationCache() {
   ++g_cache_epoch;
-  for (auto it = g_translation_cache.begin(); it != g_translation_cache.end();) {
-    if (it->second.pins) { ++it; continue; }
-    g_translation_cache_bytes -= it->second.bytes;
-    JitReleaseSlot(&it->second.jit);
-    it = g_translation_cache.erase(it);
+  std::erase_if(g_detached_translations, [](auto& node) {
+    if (node.mapped().pins) return false;
+    JitReleaseSlot(&node.mapped().jit);
+    return true;
+  });
+  while (!g_translation_cache.empty()) {
+    auto node = g_translation_cache.extract(g_translation_cache.begin());
+    if (node.mapped().pins) {
+      g_detached_translations.push_back(std::move(node));
+    } else {
+      JitReleaseSlot(&node.mapped().jit);
+    }
   }
-  for (auto it = g_compiled_only_cache.begin(); it != g_compiled_only_cache.end();) {
-    it = it->second.pins ? std::next(it) : g_compiled_only_cache.erase(it);
+  g_translation_cache_bytes = 0;
+  while (!g_compiled_only_cache.empty()) {
+    auto node = g_compiled_only_cache.extract(g_compiled_only_cache.begin());
+    if (node.mapped().pins) g_detached_translations.push_back(std::move(node));
   }
   g_translation_cache_hits = g_translation_cache_misses = 0;
   g_compiled_only_hits = 0;
@@ -1027,25 +1074,11 @@ bool DefineTopLevelCached(xe::cpu::ppc::PPCFrontend* frontend,
   if (memory && GetProbeExecuteCorrectnessOnAssemble() && !IsHIRCorrectnessExecutionActive()) {
     if (CachedTranslation* cached = LookupTranslation(key, true)) {
       ++g_translation_cache_hits;
-      ++cached->pins;
-      NoteTrapPhase(kTrapPhaseExecute, cached->begin);
-      JitSetCandidate(cached->builder.get(), &cached->jit);
-      const HIRCorrectnessResult correctness =
-          ExecuteHIRCorrectnessProbe(cached->builder.get(), memory);
-      --cached->pins;
       ++g_probe_telemetry.assembled_functions;
-      g_probe_telemetry.hir_blocks = cached->hir_blocks;
-      g_probe_telemetry.hir_instructions = cached->hir_instructions;
-      g_probe_telemetry.last_guest_address = function->address();
-      g_probe_telemetry.correctness_instructions = correctness.instructions_executed;
-      g_probe_telemetry.correctness_r3 = correctness.r3;
-      g_probe_telemetry.correctness_status =
-          !correctness.supported ? 1u : (!correctness.reached_return_boundary ? 2u : 3u);
-      g_probe_telemetry.correctness_blocker_kind = correctness.blocker_kind;
-      g_probe_telemetry.correctness_blocker_opcode = correctness.blocker_opcode;
-      g_probe_telemetry.correctness_blocker_address = correctness.blocker_address;
+      ExecuteTopLevelTranslation(*cached, memory);
       return true;
     }
+    return DefineOrRunCached(frontend, function, key, true, memory);
   }
   return DefineOrRunCached(frontend, function, key);
 }
@@ -1125,8 +1158,8 @@ bool ProbeAssembler::Assemble(xe::cpu::GuestFunction* function, xe::cpu::hir::HI
   }
 
   HIRCorrectnessResult correctness;
-  if (nested_execution && g_defer_first_run && !g_deferred_first_run &&
-      CanRetainTranslatedBuilder()) {
+  if ((nested_execution || g_defer_top_level_run) && g_defer_first_run &&
+      !g_deferred_first_run && CanRetainTranslatedBuilder()) {
     // DefineOrRunCached runs it once it is retained (see g_defer_first_run).
     g_deferred_first_run = true;
     correctness.supported = true;

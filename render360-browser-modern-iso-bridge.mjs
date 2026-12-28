@@ -27,11 +27,13 @@ function refreshModernStaticCopy(){
   const active=document.querySelector('#statusSheet .port-row.active p');
   if(active)active.textContent='The modern browser bootstrap has XDVDFS ISO input, retail XEX preparation/PE mapping, side-effect-free Xenia PPC translation, a native cooperative Xbox guest-thread scheduler with persistent per-thread PPCContext snapshots, live kernel-import ABI routing, sparse guest RAM, native circular Xenos ring consumption, real XE_SWAP boundaries, upstream Xenia shader translation, Naga WGSL conversion, Safari WebGPU validation and a fail-closed VdSwap frontbuffer path. The browser keeps pumping runnable title threads between browser yields rather than stopping after the first entry slice.';
 }
+// A title can run for hours: the on-page log keeps its newest lines only.
+const MAX_LOG_ROWS=400;
 function hostLog(level,message){
   const text=`${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}  ${level.toUpperCase()}  ${message}`;
   console[level==='error'?'error':level==='warn'?'warn':'info'](`[Render360] ${message}`);
   const body=$('consoleBody');if(!body)return;
-  const row=document.createElement('div');row.className=`log ${level}`;row.textContent=text;body.appendChild(row);body.scrollTop=body.scrollHeight;
+  const row=document.createElement('div');row.className=`log ${level}`;row.textContent=text;body.appendChild(row);while(body.children.length>MAX_LOG_ROWS)body.firstElementChild.remove();body.scrollTop=body.scrollHeight;
   const count=$('logCount');if(count)count.textContent=String(body.children.length);
 }
 function stopActiveScheduler(){
@@ -288,7 +290,7 @@ export async function runModernXboxIso(file){
   try{
     const [core,bootstrap]=await Promise.all([getCore(),getBootstrap()]);trapBootstrap=bootstrap;if(run!==activeRun)return null;
     setGate('gateExtract','','DEFAULT.XEX');setText('boundaryTitle','default.xex found — preparing retail image…');setText('boundaryText','Decrypting/decompressing and mapping the real title image, translating it without side effects, then running it through the native Xbox guest-thread scheduler.');
-    const guestRun=browserGuestRunOptions({bootstrap,onFrame:()=>{const frame=captureTitleFrontbuffer({bootstrap});if(frame?.captured)presentTitleFrontbuffer(frame);},onProgress:message=>{if(run===activeRun){setText('boundaryTitle','Game running');setText('boundaryText',message);}}});
+    const guestRun=browserGuestRunOptions({bootstrap,onFrame:()=>{const frame=captureTitleFrontbuffer({bootstrap,view:true});if(frame?.captured)presentTitleFrontbuffer(frame);},onProgress:message=>{if(run===activeRun){setText('boundaryTitle','Game running');setText('boundaryText',message);}}});
     const handoff=await handoffXboxIsoBrowser({core,file,bootstrap,entryBytes:ENTRY_WINDOW_BYTES,guestRun});if(run!==activeRun)return handoff.result;
     const {result,threadScheduler,primaryThread,schedulerReport,schedulerBlocker}=handoff;
     let ppcSession=handoff.ppcSession??null;

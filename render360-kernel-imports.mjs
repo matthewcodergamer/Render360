@@ -19,7 +19,7 @@ function imageBaseFromXex(xexBytes){
 }
 
 function parsePreparedPe(preparedImage){
-  const p=Buffer.from(preparedImage);
+  const p=preparedImage;  // read in place: the image is tens of megabytes
   if(p.length<0x40||p[0]!==0x4d||p[1]!==0x5a)throw new Error('kernel import prepared image is not PE');
   const nt=le32(p,0x3c);
   if(nt>p.length-24||le32(p,nt)!==0x00004550)throw new Error('kernel import PE NT header invalid');

@@ -28,7 +28,7 @@ for(const token of [
 
 assert.ok(sw.includes('navigationPreload.enable'),'service worker must enable navigation preload');
 assert.ok(sw.includes('isMutableRuntime'),'service worker must separate mutable runtime assets');
-assert.ok(sw.includes("cache:'no-store'"),'mutable JS/WASM must remain network-first/no-store');
+assert.ok(/async function networkRevalidated[\s\S]*?'no-cache'[\s\S]*?\n}/.test(sw)&&sw.includes('isMutableRuntime(request)){event.respondWith(networkRevalidated(request))'),'mutable JS/WASM must be revalidated with the server on every request');
 assert.ok(settings.includes('render360-browser-features.mjs'),'app settings store must load browser feature bridge');
 assert.ok(app.includes('app-settings-store.js'),'app entrypoint must load browser settings dependency');
 assert.ok(behavior.includes("import './render360-browser-features.mjs';"),'UI behavior must directly load browser feature bridge');

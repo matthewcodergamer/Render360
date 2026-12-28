@@ -51,4 +51,9 @@ void GuestFiberHostYieldIfDue();
 bool GuestFiberSleepUntil(uint64_t deadline_ns);
 bool GuestFiberIdle(uint64_t deadline_ns);
 
+// Waits for the host to read file bytes it cannot supply synchronously
+// (r360_vfs_host_io_* name them). True once they are available: retry the
+// read. False when the host cannot help; the caller stops as before.
+bool GuestFiberHostIoWait();
+
 }  // namespace render360::xenia_web

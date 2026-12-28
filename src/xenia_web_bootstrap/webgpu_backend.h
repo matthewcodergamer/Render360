@@ -57,6 +57,9 @@ enum GpuStreamOp : uint32_t {
   // tiles, MSAA samples, format, x / y / width / height (pixels from the
   // base tile), clear value low / high (guest encoding).
   kGpuStreamClear = 12,
+  // The texture cache evicted a texture (Xenia TextureCache memory limits):
+  // id. No later op uses it.
+  kGpuStreamTextureDestroy = 13,
 };
 
 // Pipeline state, following Xenia's VulkanPipelineCache::PipelineDescription.

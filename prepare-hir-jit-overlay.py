@@ -28,12 +28,14 @@ replace_once('#include "hir_correctness_executor.h"\n',
 replace_once('HIRCorrectnessResult ExecuteHIRCorrectnessProbe(\n',
              '// R360_GUEST_JIT_HOOK\nbool JitTryExecute(xe::cpu::hir::HIRBuilder* builder, xe::Memory* memory,\n'
              '                   xe::cpu::ppc::PPCContext& context, HIRCorrectnessResult* result);\n'
+             'bool JitTryInterior(xe::cpu::hir::HIRBuilder* builder, uint32_t entry, xe::Memory* memory,\n'
+             '                    xe::cpu::ppc::PPCContext& context, HIRCorrectnessResult* result);\n'
              'void JitProfileInterpreted(xe::cpu::hir::HIRBuilder* builder, uint32_t reason, uint32_t instructions);\n'
              'HIRCorrectnessResult ExecuteHIRCorrectnessProbe(\n',
              'probe declaration')
 replace_once('  result = ExecuteBuilder(builder, memory, *g_active_context, execution_entry);\n',
-             '  if (execution_entry ||\n'
-             '      !JitTryExecute(builder, memory, *g_active_context, &result)) {\n'
+             '  if (!(execution_entry ? JitTryInterior(builder, execution_entry, memory, *g_active_context, &result)\n'
+             '                        : JitTryExecute(builder, memory, *g_active_context, &result))) {\n'
              '    const uint32_t jit_decision = execution_entry ? 0u : JitLastDecision();\n'
              '    result = ExecuteBuilder(builder, memory, *g_active_context, execution_entry);\n'
              '    JitProfileInterpreted(builder, jit_decision, result.instructions_executed);\n'

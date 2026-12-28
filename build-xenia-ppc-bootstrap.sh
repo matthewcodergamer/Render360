@@ -46,6 +46,7 @@ python3 "$ROOT/prepare-xenia-compiler-overlay.py"
 python3 "$ROOT/prepare-xenia-hir-value-overlay.py"
 python3 "$ROOT/prepare-xenia-ppc-scanner-overlay.py"
 python3 "$ROOT/prepare-xenia-ppc-translator-overlay.py"
+python3 "$ROOT/prepare-xenia-ppc-spin-hint-overlay.py"
 python3 "$ROOT/prepare-xenia-draw-util-overlay.py"
 python3 "$ROOT/prepare-vmx-executor-overlay.py"
 python3 "$ROOT/prepare-title-runtime-memory-overlay.py"
@@ -82,6 +83,7 @@ if [ -n "$LLVM_INCLUDE" ] && [ -d "$LLVM_INCLUDE" ]; then
 fi
 
 source "$ROOT/xenia-ppc-sources.sh"
+COMMON_C=("${XMA_C_FLAGS[@]}" "${COMMON_C[@]}")
 
 classify_failure() {
   local log="$1"

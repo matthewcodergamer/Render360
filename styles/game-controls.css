@@ -1,0 +1,129 @@
+/* Render360 in-game controls. Loaded last; it keeps the measured XeniOS look
+   of controller.css and lays the controls out in units (--u) that keep their
+   shape on every screen: the left group hangs from the left edge, the right
+   group from the right one. body[data-touch-controls] comes from
+   runtime/game-input.js. */
+
+body:not([data-touch-controls="on"]) #runtimeView #controllerLayer{display:none!important}
+body[data-touch-controls="on"] #runtimeView #controllerLayer{display:block!important}
+
+#runtimeView,#runtimeView *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+#runtimeView{touch-action:none;overscroll-behavior:none}
+
+html body #runtimeView .controller-layer{
+  --u:min(1vw,2.1643vh);
+  --k:clamp(.75,var(--controller-scale,1),1.2);
+  opacity:clamp(.38,calc(var(--controller-alpha,.14) * 4.8),1)!important;
+  transform:none!important;width:100%!important;height:100%!important;inset:0!important;
+}
+html body #runtimeView .controller-layer.paused{opacity:.16!important;pointer-events:none!important}
+html body #runtimeView .left-controls,html body #runtimeView .right-controls,html body #runtimeView .top-controls{
+  position:absolute!important;inset:0!important;width:auto!important;height:auto!important;padding:0!important;margin:0!important;transform:none!important;pointer-events:none!important;display:block!important;
+}
+html body #runtimeView .left-controls>*,html body #runtimeView .right-controls>*:not(.face-grid),html body #runtimeView .face,html body #runtimeView .top-control{pointer-events:auto!important;touch-action:none}
+html body #runtimeView .left-controls,html body #runtimeView .right-controls{transform:scale(var(--k))!important}
+html body #runtimeView .left-controls{transform-origin:left bottom!important}
+html body #runtimeView .right-controls{transform-origin:right bottom!important}
+html body #runtimeView .right-controls .face-grid{position:absolute!important;inset:0!important;width:auto!important;height:auto!important;transform:none!important;display:block!important;pointer-events:none!important}
+
+/* Buttons */
+#runtimeView .control.pressed{filter:brightness(1.7)!important;transform:scale(.94)!important}
+html body #runtimeView .trigger{position:absolute!important;top:auto!important;bottom:calc(22.4 * var(--u))!important;width:calc(10.44 * var(--u))!important;height:calc(4.6 * var(--u))!important;border-radius:calc(2.2 * var(--u))!important}
+html body #runtimeView .left-controls .trigger{left:calc(15 * var(--u))!important;right:auto!important}
+html body #runtimeView .right-controls .trigger{right:calc(9.15 * var(--u))!important;left:auto!important}
+html body #runtimeView .face{position:absolute!important;left:auto!important;top:auto!important;width:calc(6 * var(--u))!important;height:calc(5 * var(--u))!important;border-radius:calc(2.5 * var(--u))!important}
+html body #runtimeView .face.y{right:calc(22.2 * var(--u))!important;bottom:calc(19.8 * var(--u))!important}
+html body #runtimeView .face.x{right:calc(28 * var(--u))!important;bottom:calc(15 * var(--u))!important}
+html body #runtimeView .face.b{right:calc(16.4 * var(--u))!important;bottom:calc(15 * var(--u))!important}
+html body #runtimeView .face.a{right:calc(22.2 * var(--u))!important;bottom:calc(10.2 * var(--u))!important}
+
+/* Sticks and D-pad */
+html body #runtimeView .stick{position:absolute!important;top:auto!important;overflow:visible!important;box-shadow:none!important}
+html body #runtimeView .left-controls #leftStick{left:calc(12.05 * var(--u))!important;right:auto!important;bottom:calc(8.4 * var(--u))!important;width:calc(16.35 * var(--u))!important;height:calc(12.4 * var(--u))!important;border-radius:calc(5.6 * var(--u))!important}
+html body #runtimeView .right-controls #rightStick{right:calc(32 * var(--u))!important;left:auto!important;bottom:calc(1.8 * var(--u))!important;width:calc(12 * var(--u))!important;height:calc(12 * var(--u))!important;border-radius:50%!important;border:1.2px solid var(--x16-move-edge)!important;background:var(--x16-move)!important}
+html body #runtimeView .stick .stick-knob{position:absolute!important;left:50%!important;top:50%!important;width:calc(6 * var(--u))!important;height:calc(6 * var(--u))!important;margin:calc(-3 * var(--u)) 0 0 calc(-3 * var(--u))!important;border-radius:50%!important;border:1px solid rgba(255,255,255,.35)!important;background:rgba(255,255,255,.16)!important;opacity:0!important;pointer-events:none!important;transition:opacity .12s}
+html body #runtimeView .stick.held .stick-knob{opacity:1!important}
+html body #runtimeView .stick.held .stick-label{opacity:0}
+#runtimeView .stick .stick-label{position:absolute;inset:0;display:grid;place-items:center;margin:0;pointer-events:none;font-size:12px;font-weight:600;color:rgba(255,255,255,.74);transform:none}
+#runtimeView .look-stick .r360-stick-guide{display:none}
+#runtimeView .dpad{position:absolute;left:calc(32 * var(--u));bottom:calc(1.8 * var(--u));width:calc(12 * var(--u));height:calc(12 * var(--u))}
+#runtimeView .dpad::before,#runtimeView .dpad::after{content:"";position:absolute;background:var(--x16-move);border:1.2px solid var(--x16-move-edge);border-radius:calc(1.1 * var(--u))}
+#runtimeView .dpad::before{left:33%;right:33%;top:0;bottom:0}
+#runtimeView .dpad::after{top:33%;bottom:33%;left:0;right:0;border-left-width:1.2px;clip-path:none}
+#runtimeView .dpad i{position:absolute;z-index:1;width:0;height:0;border:calc(.85 * var(--u)) solid transparent}
+#runtimeView .dpad i.up{left:50%;top:7%;margin-left:calc(-.85 * var(--u));border-top:0;border-bottom-color:rgba(255,255,255,.72)}
+#runtimeView .dpad i.down{left:50%;bottom:7%;margin-left:calc(-.85 * var(--u));border-bottom:0;border-top-color:rgba(255,255,255,.72)}
+#runtimeView .dpad i.left{top:50%;left:7%;margin-top:calc(-.85 * var(--u));border-left:0;border-right-color:rgba(255,255,255,.72)}
+#runtimeView .dpad i.right{top:50%;right:7%;margin-top:calc(-.85 * var(--u));border-right:0;border-left-color:rgba(255,255,255,.72)}
+#runtimeView .dpad.is-up i.up{border-bottom-color:#30d158}#runtimeView .dpad.is-down i.down{border-top-color:#30d158}
+#runtimeView .dpad.is-left i.left{border-right-color:#30d158}#runtimeView .dpad.is-right i.right{border-left-color:#30d158}
+html body #runtimeView .stick-click{position:absolute!important;width:calc(4.9 * var(--u))!important;height:calc(4.9 * var(--u))!important;min-width:0!important;padding:0!important;border-radius:50%!important;font-size:11px!important;background:var(--x16-move)!important;border:1px solid var(--x16-move-edge)!important}
+#runtimeView .stick-click.ls{left:max(calc(5.6 * var(--u)),calc(var(--safe-left,0px) + 4px));bottom:calc(3 * var(--u))}
+#runtimeView .stick-click.rs{right:max(calc(5.6 * var(--u)),calc(var(--safe-right,0px) + 4px));bottom:calc(3 * var(--u))}
+
+/* Top row */
+html body #runtimeView .top-controls>div{position:absolute!important;top:max(calc(5.1 * var(--u)),calc(var(--safe-top,0px) + 6px))!important;bottom:auto!important;transform:none!important;display:flex!important;padding:0!important;margin:0!important;pointer-events:none!important}
+html body #runtimeView .top-controls>div:first-child{left:max(calc(10.9 * var(--u)),calc(var(--safe-left,0px) + 8px))!important;right:auto!important}
+html body #runtimeView .top-controls>div:nth-child(2){left:0!important;right:0!important;justify-content:center!important;gap:calc(1.9 * var(--u))!important}
+html body #runtimeView .top-controls>div:last-child{left:auto!important;right:calc(20.2 * var(--u))!important;gap:calc(1.5 * var(--u))!important}
+html body #runtimeView .top-control{width:calc(7.4 * var(--u))!important;height:calc(4.6 * var(--u))!important;min-width:0!important;padding:0!important;border-radius:calc(2.2 * var(--u))!important;font-size:11px!important}
+html body #runtimeView #pauseButton{width:calc(9.6 * var(--u))!important}
+
+/* PC-port games have a camera stick of their own */
+.controller-layer[data-platform="pc"] #rightStick,.controller-layer[data-platform="pc"] #dpad,.controller-layer[data-platform="pc"] .stick-click{display:none!important}
+
+/* On a phone the statistics are one line; they never cover a button. */
+@media (max-height:500px),(orientation:portrait) and (max-width:600px){
+  body[data-touch-controls="on"] #runtimeView .performance-hud{width:auto!important;min-width:0!important;max-width:none!important;padding:3px 7px!important;left:auto!important;pointer-events:none}
+  body[data-touch-controls="on"] #runtimeView .performance-hud>*:not(.x-hud-table){display:none!important}
+  body[data-touch-controls="on"] #runtimeView .performance-hud .x-hud-table{display:flex!important;gap:5px;font-size:10px!important}
+  body[data-touch-controls="on"] #runtimeView .performance-hud .x-hud-table>*:nth-child(n+3){display:none!important}
+}
+
+@media (orientation:portrait){
+  /* The picture sits at the top, the controls under it (nothing to see
+     through to). */
+  html body #runtimeView .controller-layer:not(.paused){--u:min(1vw,.5vh);opacity:1!important}
+  body[data-touch-controls="on"] #runtimeView .performance-hud{top:calc(var(--safe-top,0px) + 16px)!important}
+  body[data-touch-controls="on"] #runtimeView .runtime-stage #titleFrameCanvas,
+  body[data-touch-controls="on"] #runtimeView .runtime-stage #titleFrameWebGPUCanvas,
+  body[data-touch-controls="on"] #runtimeView .runtime-stage .title-canvas{object-position:50% calc(var(--safe-top,0px) + 58px)!important}
+  html body #runtimeView .left-controls,html body #runtimeView .right-controls{bottom:var(--safe-bottom,0px)!important}
+  html body #runtimeView .top-controls>div{top:calc(var(--safe-top,0px) + 8px)!important}
+  html body #runtimeView .top-controls>div:first-child{left:12px!important}
+  html body #runtimeView .top-control{width:calc(15 * var(--u))!important;height:calc(9 * var(--u))!important;border-radius:calc(4.5 * var(--u))!important}
+  html body #runtimeView #pauseButton{width:calc(20 * var(--u))!important}
+  html body #runtimeView .top-controls>div:nth-child(2){top:auto!important;bottom:calc(var(--safe-bottom,0px) + 70 * var(--u))!important;flex-direction:column!important;align-items:center!important;gap:calc(3 * var(--u))!important}
+  html body #runtimeView .top-controls>div:last-child{display:flex!important;left:0!important;right:0!important;top:auto!important;bottom:calc(var(--safe-bottom,0px) + 96 * var(--u))!important;justify-content:center!important;gap:calc(14 * var(--u))!important}
+  html body #runtimeView .top-controls>div:last-child .top-control{width:calc(19 * var(--u))!important}
+  html body #runtimeView .trigger{bottom:calc(96 * var(--u))!important;width:calc(19 * var(--u))!important;height:calc(9 * var(--u))!important;border-radius:calc(4.5 * var(--u))!important}
+  html body #runtimeView .left-controls .trigger{left:calc(50vw - 47 * var(--u))!important}
+  html body #runtimeView .right-controls .trigger{right:calc(50vw - 47 * var(--u))!important}
+  html body #runtimeView .left-controls #leftStick{left:calc(50vw - 47 * var(--u))!important;bottom:calc(52 * var(--u))!important;width:calc(36 * var(--u))!important;height:calc(36 * var(--u))!important;border-radius:50%!important}
+  html body #runtimeView .stick .stick-knob{width:calc(17 * var(--u))!important;height:calc(17 * var(--u))!important;margin:calc(-8.5 * var(--u)) 0 0 calc(-8.5 * var(--u))!important}
+  html body #runtimeView .face{width:calc(13.5 * var(--u))!important;height:calc(13.5 * var(--u))!important;border-radius:50%!important}
+  html body #runtimeView .face.y{right:calc(50vw - 34 * var(--u))!important;bottom:calc(75.5 * var(--u))!important}
+  html body #runtimeView .face.x{right:calc(50vw - 22 * var(--u))!important;bottom:calc(63.5 * var(--u))!important}
+  html body #runtimeView .face.b{right:calc(50vw - 46 * var(--u))!important;bottom:calc(63.5 * var(--u))!important}
+  html body #runtimeView .face.a{right:calc(50vw - 34 * var(--u))!important;bottom:calc(51.5 * var(--u))!important}
+  #runtimeView .dpad{left:calc(50vw - 40 * var(--u));bottom:calc(10 * var(--u));width:calc(32 * var(--u));height:calc(32 * var(--u))}
+  #runtimeView .dpad i{border-width:calc(2.2 * var(--u))}
+  #runtimeView .dpad i.up,#runtimeView .dpad i.down{margin-left:calc(-2.2 * var(--u))}
+  #runtimeView .dpad i.left,#runtimeView .dpad i.right{margin-top:calc(-2.2 * var(--u))}
+  html body #runtimeView .right-controls #rightStick{right:calc(50vw - 40 * var(--u))!important;bottom:calc(10 * var(--u))!important;width:calc(32 * var(--u))!important;height:calc(32 * var(--u))!important}
+  html body #runtimeView .stick-click{width:calc(12 * var(--u))!important;height:calc(12 * var(--u))!important}
+  #runtimeView .stick-click.ls{left:calc(50vw - 6 * var(--u));bottom:calc(29 * var(--u))}
+  #runtimeView .stick-click.rs{right:calc(50vw - 6 * var(--u));bottom:calc(12 * var(--u))}
+}
+
+/* Messages from the input module */
+.input-toast{position:absolute;z-index:60;left:50%;bottom:max(18px,calc(var(--safe-bottom,0px) + 10px));transform:translate(-50%,10px);max-width:calc(100% - 32px);padding:9px 15px;border-radius:18px;background:rgba(20,20,22,.86);border:1px solid rgba(255,255,255,.16);color:#f5f5f7;font:600 13px/1.35 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;text-align:center;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none}
+.input-toast.shown{opacity:1;transform:translate(-50%,0)}
+body[data-touch-controls="on"] .input-toast{bottom:auto;top:max(56px,calc(var(--safe-top,0px) + 50px))}
+
+/* Key list */
+.controls-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px 14px;padding:6px 0 4px}
+.controls-list button{display:flex;justify-content:space-between;align-items:center;gap:10px;min-height:36px;padding:5px 10px;border-radius:9px;border:1px solid var(--separator,rgba(128,128,128,.25));background:transparent;color:inherit;font:inherit;font-size:14px;text-align:left;cursor:pointer}
+.controls-list button b{font-weight:600;opacity:.75;text-align:right}
+.controls-list button.capturing{border-color:#30d158}.controls-list button.capturing b{color:#30d158;opacity:1}
+#controlsSheet .sheet-content{max-height:min(62vh,560px);overflow:auto}

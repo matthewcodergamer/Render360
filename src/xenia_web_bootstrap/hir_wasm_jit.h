@@ -1,7 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
+namespace xe::cpu {
+class Module;
+}
 namespace xe::cpu::hir {
 class Block;
 class HIRBuilder;
@@ -36,10 +41,16 @@ struct JitSlot {
   // The compiled code holds no pointer into its HIR builder (no single-op
   // executor fallbacks), so it can run after the builder is freed.
   bool builder_free = false;
-  // No HIR value is used outside its defining block, so the code can be
-  // entered at any block head (JitOsrFunction).
-  bool osr_capable = false;
+  // Dispatcher segments the code can be entered at from outside: block heads
+  // no HIR value or local defined earlier is live into (JitOsrFunction).
+  std::vector<bool> entries;
+  // The same entries by guest address, sorted (JitInteriorSegment).
+  std::vector<std::pair<uint32_t, uint32_t>> interior;
 };
+
+// Dispatcher segment of the compiled code's entry at guest address `address`
+// inside the function; 0 when there is none.
+uint32_t JitInteriorSegment(const JitSlot& slot, uint32_t address);
 
 // Compiled code can run (a JIT compiler is installed and enabled).
 bool JitEnabled();
@@ -47,6 +58,7 @@ bool JitEnabled();
 // The next HIR execution of `builder` belongs to `slot` (set by the cache just
 // before it runs the builder).
 void JitSetCandidate(xe::cpu::hir::HIRBuilder* builder, JitSlot* slot);
+const JitSlot* JitCandidateSlot(xe::cpu::hir::HIRBuilder* builder);
 
 // Table index of the compiled function for `builder` (signature
 // (i32 context) -> i32 status), or 0 to run it on the executor. Consumes the
@@ -67,10 +79,30 @@ uint32_t JitRejectOpcode(xe::cpu::hir::HIRBuilder* builder);
 JitSlot* JitTakeOsrSlot(xe::cpu::hir::HIRBuilder* builder);
 // Compiled function for entering `builder` mid-run, compiling it now when
 // `hot` (else when it has run often enough); 0 when it cannot be entered.
-uint32_t JitOsrFunction(xe::cpu::hir::HIRBuilder* builder, JitSlot* slot, bool hot);
+uint32_t JitOsrFunction(xe::cpu::hir::HIRBuilder* builder, JitSlot* slot, bool hot, uint32_t segment);
 // Dispatcher segment where `block` starts in the compiled function.
 uint32_t JitSegmentOfBlock(xe::cpu::hir::HIRBuilder* builder,
                            const xe::cpu::hir::Block* block);
+
+// --- Guest calls made by compiled code (probe_backend.cpp) ---
+// Compiled function for a plain (non-tail) call to `address`; 0 when the call
+// needs the general path: not compiled, an import, the host stack nearly full.
+uint32_t JitCallTarget(uint32_t address);
+// Runs the tail call a function deferred to the caller that is running it
+// (TranslateNestedGuestAddress); true when none is pending.
+bool RunPendingGuestTails();
+extern uint32_t g_tail_frames_active;
+extern bool g_pending_tail_valid;
+extern uint32_t g_pending_tail_address, g_pending_tail_flags;
+extern xe::cpu::Module* g_pending_tail_module;
+// Compiled function and its dispatcher segment for a tail call to `address`
+// (often inside the function that owns it), else 0.
+uint32_t JitTailTarget(uint32_t address, uint32_t* segment);
+// A tail call that needs the general path.
+bool RunGuestTail(uint32_t address, xe::cpu::Module* module, uint32_t flags);
+// The first register `address` saves or restores when it is one of the
+// compiler's shared __savegprlr_N / __restgprlr_N entries, else 0.
+uint32_t JitSharedGprHelper(uint32_t address, bool* restores);
 
 // The cache entry owning `slot` is being destroyed.
 void JitReleaseSlot(JitSlot* slot);

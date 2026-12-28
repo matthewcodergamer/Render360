@@ -18,6 +18,8 @@
 //    Xenia's system heap in the 0x80000000 XEX range.
 
 #include "xam_xdbf.h"
+#include "xma_decoder.h"
+#include "fiber_local.h"
 #include "kernel_xboxkrnl_services.h"
 
 #include <time.h>
@@ -30,8 +32,10 @@ extern "C" __attribute__((weak)) uint64_t r360_guest_clock_ns() {
   return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
 extern "C" __attribute__((weak)) uint32_t r360_guest_clock_deterministic() { return 0; }
+extern "C" __attribute__((weak)) uint32_t r360_hir_total_instructions_millions() { return 0; }
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +56,7 @@ extern "C" __attribute__((weak)) uint32_t r360_guest_clock_deterministic() { ret
 namespace render360::xenia_web {
 __attribute__((weak)) bool GuestFiberYield(bool) { return false; }
 __attribute__((weak)) void GuestFiberNoteProgress() {}
+__attribute__((weak)) uint64_t GuestFiberYieldBackoffNs() { return 0; }
 __attribute__((weak)) bool GuestFibersActive() { return false; }
 __attribute__((weak)) bool GuestInterruptActive() { return false; }
 __attribute__((weak)) void GuestFiberHostYieldIfDue() {}
@@ -310,9 +315,12 @@ struct ExecutableModule {
 };
 ExecutableModule g_exe;
 uint32_t g_process_info_block = 0;
-uint32_t g_caller_r13 = 0;
-uint32_t g_caller_lr = 0;
-uint32_t g_caller_r1 = 0;
+// The kernel call in progress, per guest thread: other threads make calls of
+// their own while this one is suspended in a wait. (A shared g_status made a
+// wait that had succeeded look blocked, and run - consume its event - twice.)
+R360_FIBER_LOCAL uint32_t g_caller_r13 = 0;
+R360_FIBER_LOCAL uint32_t g_caller_lr = 0;
+R360_FIBER_LOCAL uint32_t g_caller_r1 = 0;
 uint32_t g_irql = 0;
 uint32_t g_next_thread_id = 2;  // The primary thread is thread id 1.
 uint64_t g_virtual_time_100ns = 0;
@@ -323,8 +331,11 @@ uint32_t g_graphics_interrupt_user_data = 0;
 // The guest thread whose stack and KPCR graphics interrupts run on (Xenia's
 // "GPU VSync" host thread), kept suspended so the scheduler never runs it.
 uint32_t g_interrupt_thread = 0;
-uint64_t g_last_vblank_ms = 0;
+constexpr uint64_t kVblankPeriodNs = 16666667ull;
+uint64_t g_last_vblank_ns = 0;
 uint32_t g_interrupt_poll = 0;
+bool g_lock_waiters = false;  // a thread waits for a guest lock (WouldBlock reason 3)
+uint64_t g_last_retry_ms = 0;
 uint32_t g_vblank_interrupts = 0;
 uint32_t g_cp_interrupts = 0;
 
@@ -346,7 +357,7 @@ struct WaitInfo {
   uint32_t object_type = 0;
   uint32_t reason = 0;  // 1 infinite wait, 2 spinning bounded wait, 3 lock.
 };
-WaitInfo g_wait;
+R360_FIBER_LOCAL WaitInfo g_wait;
 // Last blocking wait of each guest thread suspended in a fiber yield, with
 // the guest return address (diagnostics: r360_kernel_thread_wait).
 struct ThreadWait {
@@ -408,8 +419,9 @@ struct InputPad {
   int16_t thumb_lx = 0, thumb_ly = 0, thumb_rx = 0, thumb_ry = 0;
   uint16_t vibration_left = 0, vibration_right = 0;
 };
-// Render360 exposes one controller (touch overlay or physical gamepad) as
-// user 0. The browser updates it through r360_input_set_gamepad.
+// User 0 always has a controller (touch overlay, keyboard and mouse, or the
+// first physical gamepad); further gamepads are users 1 to 3. The browser
+// updates them through r360_input_set_gamepad.
 std::array<InputPad, 4>& Input() {
   static std::array<InputPad, 4> pads = [] {
     std::array<InputPad, 4> initial{};
@@ -1037,8 +1049,8 @@ void UpdateTimerByGuest(uint32_t guest) {
 // ---------------------------------------------------------------------------
 // Service outcome plumbing.
 
-uint32_t g_status = kKernelServiceSuccess;
-bool g_handled = true;
+R360_FIBER_LOCAL uint32_t g_status = kKernelServiceSuccess;
+R360_FIBER_LOCAL bool g_handled = true;
 
 
 uint32_t Terminal(uint32_t kind, uint32_t code, uint32_t module,
@@ -1322,21 +1334,29 @@ struct AudioClient {
   uint32_t wrapped_arg = 0;
   uint32_t available = 0;
   uint32_t queued = 0;
+  uint64_t last_activity_ns = 0;  // last callback or submitted frame
 };
 constexpr uint32_t kMaxAudioClients = 8;
 // Xenia AudioSystem::kMaximumQueuedFrames.
-constexpr uint32_t kAudioMaxQueuedFrames = 64;
+constexpr uint32_t kAudioQueueLimit = 64;
+// Frames of 5.3 ms the title renders ahead of what is heard
+// (r360_audio_set_queue_frames): the delay, and what covers a stall.
+uint32_t g_audio_queue_frames = 24;
 std::array<AudioClient, kMaxAudioClients> g_audio_clients{};
 // The audio "driver" plays one 256-sample frame per 16/3 ms (48 kHz), like
 // Xenia's SDL driver releasing the client semaphore per consumed frame.
-uint64_t g_audio_origin_ms = 0;
+uint64_t g_audio_origin_ns = 0;
 uint64_t g_audio_frames_played = 0;
 uint32_t g_audio_thread = 0;
+// Guest code of the audio worker (StartAudioWorker): its page, the import
+// thunk in it, and the {callback, argument} pair in the page after it.
+uint32_t g_audio_worker_code = 0;
+constexpr uint32_t kAudioWorkerThunk = 0x40u, kAudioWorkerCall = 0x1000u;
+constexpr uint32_t kAudioWorkerWaitOrdinal = 0xFFF0u;  // not an xboxkrnl export
+uint32_t AudioWorkerWait();
 uint32_t g_audio_callbacks = 0;
 // XMA hardware contexts (Xenia XmaDecoder: 320 x 64-byte contexts in
-// physical memory). Decoding is not implemented yet; allocation is.
-constexpr uint32_t kXmaContextCount = 320;
-constexpr uint32_t kXmaContextBytes = 64;
+// physical memory), decoded by xma_decoder.cpp.
 uint32_t g_xma_context_base = 0;
 std::array<bool, kXmaContextCount> g_xma_context_used{};
 
@@ -2259,10 +2279,8 @@ bool g_pending_stack_pointer_valid = false;
 // ---------------------------------------------------------------------------
 // XMA contexts (Xenia xboxkrnl_audio_xma.cc / apu/xma_context.h). A context
 // is 16 big-endian dwords whose bitfields are numbered from the LSB of each
-// dword. There is no XMA decoder yet, so buffers the title marks valid are
-// never consumed; XMABlockWhileInUse reports that as a named wait.
-
-constexpr uint32_t kWaitReasonXmaDecoder = 5u;
+// dword. Kicking a context decodes at once (xma_decoder.cpp), so none is ever
+// in use when the title asks.
 
 struct XmaField {
   uint32_t dword, shift, bits;
@@ -2303,9 +2321,10 @@ uint32_t GuestPhysicalAddress(uint32_t address) {
   }
   return address;
 }
-std::set<uint32_t>& XmaEnabledContexts() {
-  static std::set<uint32_t> contexts;
-  return contexts;
+// Index of the context at `address`, or kXmaContextCount.
+uint32_t XmaContextIndex(uint32_t address) {
+  if (!g_xma_context_base || address < g_xma_context_base) return kXmaContextCount;
+  return std::min((address - g_xma_context_base) / kXmaContextBytes, kXmaContextCount);
 }
 // XmaDecoder::Setup allocates the context array once, in physical memory.
 bool EnsureXmaContextArray() {
@@ -3436,12 +3455,19 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       // for the interval: the fiber sleeps until its guest-clock deadline.
       uint64_t interval = 0;
       if (!Rd64(r5, &interval)) return Invalid();
-      GuestFiberNoteProgress();
       if (GuestFibersActive() && !GuestInterruptActive()) {
-        const uint64_t deadline = TimeoutDeadlineNs(interval);
-        if (deadline <= r360_guest_clock_ns()) {
-          GuestFiberYield(false);
-          return X_STATUS_SUCCESS;
+        uint64_t deadline = TimeoutDeadlineNs(interval);
+        const uint64_t now = r360_guest_clock_ns();
+        if (deadline <= now) {
+          // Sleep(0). A thread that does nothing else is a timer or polling
+          // loop with a hardware thread to itself on the console; here it
+          // rests a little longer each time so the others can work.
+          const uint64_t rest = GuestFiberYieldBackoffNs();
+          if (!rest) {
+            GuestFiberYield(false);
+            return X_STATUS_SUCCESS;
+          }
+          deadline = now + rest;
         }
         while (r360_guest_clock_ns() < deadline) {
           if (GuestFiberSleepUntil(deadline)) continue;
@@ -3454,7 +3480,6 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       return X_STATUS_SUCCESS;
     }
     case kx::NtYieldExecution:
-      GuestFiberNoteProgress();
       GuestFiberYield(false);
       return X_STATUS_SUCCESS;
 
@@ -4529,6 +4554,8 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       return 0;
 
     // --- Audio (Xenia xboxkrnl_audio.cc) ---------------------------------------
+    case kAudioWorkerWaitOrdinal:
+      return AudioWorkerWait();
     case kx::XAudioGetSpeakerConfig:
       if (!Wr32(r3, 0x00010001u)) return Invalid();
       return X_ERROR_SUCCESS;
@@ -4551,7 +4578,7 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
         const uint32_t wrapped = PoolAlloc(4);
         if (!wrapped || !Wr32(wrapped, callback_arg)) return X_STATUS_NO_MEMORY;
         g_audio_clients[i] = {true, callback, callback_arg, 0, 0, wrapped,
-                              kAudioMaxQueuedFrames, 0};
+                              kAudioQueueLimit, 0, 0};
         if (!Wr32(r4, 0x41550000u | i)) return Invalid();
         return X_ERROR_SUCCESS;
       }
@@ -4560,6 +4587,7 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
     case kx::XAudioUnregisterRenderDriverClient:
       if ((r3 & 0xFFFF0000u) == 0x41550000u && (r3 & 0xFFFFu) < kMaxAudioClients) {
         g_audio_clients[r3 & 0xFFFFu] = {};
+        AudioRemoveClient(r3 & 0xFFFFu);
       }
       return X_ERROR_SUCCESS;
     case kx::XAudioSubmitRenderDriverFrame:
@@ -4567,10 +4595,12 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
         return Invalid();
       }
       ++g_audio_clients[r3 & 0xFFFFu].frames_submitted;
-      if (g_audio_clients[r3 & 0xFFFFu].queued < kAudioMaxQueuedFrames) {
+      if (g_audio_clients[r3 & 0xFFFFu].queued < kAudioQueueLimit) {
         ++g_audio_clients[r3 & 0xFFFFu].queued;
       }
       g_audio_clients[r3 & 0xFFFFu].last_samples = r4;
+      g_audio_clients[r3 & 0xFFFFu].last_activity_ns = r360_guest_clock_ns();
+      AudioSubmitFrame(r3 & 0xFFFFu, r4);
       return X_ERROR_SUCCESS;
     case kx::XMACreateContext: {
       if (!EnsureXmaContextArray()) return X_STATUS_NO_MEMORY;
@@ -4588,8 +4618,9 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       if (g_xma_context_base && r3 >= g_xma_context_base &&
           r3 < g_xma_context_base + kXmaContextCount * kXmaContextBytes) {
         g_xma_context_used[(r3 - g_xma_context_base) / kXmaContextBytes] = false;
+        ZeroGuest(g_xma_context_base + XmaContextIndex(r3) * kXmaContextBytes, kXmaContextBytes);
+        XmaResetContext(XmaContextIndex(r3));
       }
-      XmaEnabledContexts().erase(r3);
       return 0;
     case kx::XMAInitializeContext: {
       // XMA_CONTEXT_INIT {in0, in0_packets, in1, in1_packets, in_read_offset,
@@ -4622,6 +4653,7 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
           XmaSet(r3, kXmaLoopSubframeEnd, loop_subframe_end) &&
           XmaSet(r3, kXmaLoopSubframeSkip, loop_subframe_skip);
       if (!ok) return Invalid();
+      XmaResetContext(XmaContextIndex(r3));
       return 0;
     }
     case kx::XMASetLoopData: {
@@ -4681,21 +4713,12 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       return 0;
     }
     case kx::XMAEnableContext:
-      XmaEnabledContexts().insert(r3);
+      XmaDecodeContext(XmaContextIndex(r3), r3);
       return 0;
     case kx::XMADisableContext:
-      XmaEnabledContexts().erase(r3);
       return X_E_SUCCESS;
-    case kx::XMABlockWhileInUse: {
-      uint32_t valid0 = 0, valid1 = 0;
-      if (!XmaGet(r3, kXmaInput0Valid, &valid0) || !XmaGet(r3, kXmaInput1Valid, &valid1)) {
-        return Invalid();
-      }
-      if (valid0 || valid1) {
-        return WouldBlock(kModuleXboxkrnl, ordinal, r3, 0, kWaitReasonXmaDecoder);
-      }
+    case kx::XMABlockWhileInUse:
       return 0;
-    }
 
     // --- Crypto (Xenia xboxkrnl_crypt.cc) --------------------------------------
     case kx::XeCryptBnQwBeSigVerify:
@@ -5720,6 +5743,31 @@ uint32_t DispatchXam(uint32_t ordinal, const uint32_t* a) {
 
 }  // namespace
 
+// A completed kernel call makes blocked guest threads retry their waits. Calls
+// that cannot end any wait are left out: two of Banjo-Tooie's audio threads
+// make millions of them, and each one used to resume every blocked thread.
+bool MayUnblockThreads(uint32_t module, uint32_t ordinal) {
+  if (module != kModuleXboxkrnl) return true;
+  switch (ordinal) {
+    case kx::KeQueryPerformanceFrequency: case kx::KeQueryInterruptTime:
+    case kx::KeQuerySystemTime: case kx::KeTlsAlloc: case kx::KeTlsFree:
+    case kx::KeTlsGetValue: case kx::KeTlsSetValue: case kx::KeGetCurrentProcessType:
+    case kx::KfAcquireSpinLock: case kx::KeAcquireSpinLockAtRaisedIrql:
+    case kx::KfRaiseIrql: case kx::KfLowerIrql: case kx::KeRaiseIrqlToDpcLevel:
+    case kx::RtlEnterCriticalSection: case kx::KeDelayExecutionThread:
+    case kx::NtYieldExecution: case kx::MmQueryAddressProtect:
+    case kx::MmGetPhysicalAddress: case kx::KeEnterCriticalRegion:
+    case kx::KeLeaveCriticalRegion: case kAudioWorkerWaitOrdinal:
+      return false;
+    // A lock release matters only to a thread that found the lock taken.
+    case kx::RtlLeaveCriticalSection: case kx::KfReleaseSpinLock:
+    case kx::KeReleaseSpinLockFromRaisedIrql:
+      return std::exchange(g_lock_waiters, false);
+    default:
+      return true;
+  }
+}
+
 uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
                                        const uint32_t args[8],
                                        uint32_t* result) {
@@ -5728,6 +5776,7 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
   const uint32_t caller_r13 = g_caller_r13, caller_lr = g_caller_lr,
                  caller_r1 = g_caller_r1;
   uint64_t idle_started_ns = 0;
+  uint32_t idle_started_millions = 0;
   for (;;) {
     g_status = kKernelServiceSuccess;
     g_handled = true;
@@ -5743,6 +5792,7 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
     // A wait on an object another guest thread must signal (or a lock it
     // holds): run that thread, then retry this call. Blocked paths have no
     // side effects, so the retry sees the same arguments and fresh state.
+    if (g_status == kKernelServiceWouldBlock && g_wait.reason == 3) g_lock_waiters = true;
     if (g_status == kKernelServiceWouldBlock && g_wait.reason >= 1 &&
         g_wait.reason <= 3 && GuestFibersActive()) {
       ThreadWait& record = g_thread_waits[r360_guest_thread_current()];
@@ -5766,7 +5816,14 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
     if (g_status == kKernelServiceWouldBlock && g_wait.reason >= 1 &&
         g_wait.reason <= 3 && GuestFibersActive() && !GuestInterruptActive()) {
       const uint64_t now = r360_guest_clock_ns();
-      if (!idle_started_ns) idle_started_ns = now;
+      // Threads that ran for a while meanwhile are not deadlocked with this
+      // one (vblank handlers alone run far less).
+      constexpr uint32_t kWorkingMillions = 20;
+      const uint32_t millions = r360_hir_total_instructions_millions();
+      if (!idle_started_ns || millions - idle_started_millions > kWorkingMillions) {
+        idle_started_ns = now;
+        idle_started_millions = millions;
+      }
       // A thread waiting for the player's answer to a dialog is not
       // deadlocked, however long it waits.
       const bool player_wait = PendingMessageBox().state != MessageBox::kIdle;
@@ -5778,7 +5835,7 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
       }
     }
     if (g_status == kKernelServiceSuccess) {
-      GuestFiberNoteProgress();
+      if (MayUnblockThreads(module, ordinal)) GuestFiberNoteProgress();
       if (!g_thread_waits.empty()) g_thread_waits.erase(r360_guest_thread_current());
     }
     *result = value;
@@ -5786,58 +5843,110 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
   }
 }
 
-// Xenia AudioSystem::WorkerThreadMain: calls each registered render-driver
-// client's callback while its semaphore has frames available, on the audio
-// worker thread. The worker is a suspended guest thread whose stack and KPCR
-// the callback runs on, nested like an interrupt (it cannot block).
-void PumpAudioClients() {
-  bool any = false;
-  for (const auto& client : g_audio_clients) any |= client.used && client.callback;
-  if (!any) return;
-  const uint64_t now = MonotonicMillis();
-  if (!g_audio_origin_ms) g_audio_origin_ms = now;
-  const uint64_t played = (now - g_audio_origin_ms) * 3u / 16u;
+namespace {
+// Plays the submitted frames that are due by now; each one played gives its
+// client the credit to render another (Xenia: the driver releases the client
+// semaphore as it consumes a buffer).
+void AdvanceAudioClock() {
+  const uint64_t now = r360_guest_clock_ns();
+  if (!g_audio_origin_ns) g_audio_origin_ns = now;
+  const uint64_t played = (now - g_audio_origin_ns) * 3u / 16000000u;
+  // After a pause there is nothing left to play but what was queued.
+  if (played - g_audio_frames_played > kAudioQueueLimit) g_audio_frames_played = played - kAudioQueueLimit;
   for (; g_audio_frames_played < played; ++g_audio_frames_played) {
     for (auto& client : g_audio_clients) {
       if (!client.used || !client.queued) continue;
       --client.queued;
-      if (client.available < kAudioMaxQueuedFrames) ++client.available;
+      if (client.available < kAudioQueueLimit) ++client.available;
     }
   }
-  if (!g_audio_thread) {
-    uint32_t entry = 0;
-    for (const auto& client : g_audio_clients) {
-      if (client.used && client.callback) { entry = client.callback; break; }
+}
+
+// Xenia AudioSystem::WorkerThreadMain, the part between two callbacks: waits
+// until a client may render another frame and returns the guest address of
+// {callback, argument} for the worker's loop (StartAudioWorker) to call.
+uint32_t AudioWorkerWait() {
+  for (;;) {
+    AdvanceAudioClock();
+    bool any = false;
+    for (uint32_t i = 0; i < kMaxAudioClients; ++i) {
+      auto& client = g_audio_clients[i];
+      if (!client.used || !client.callback) continue;
+      any = true;
+      const uint64_t now = r360_guest_clock_ns();
+      // Frames asked for and not played yet. A callback that never submitted
+      // one must not count forever.
+      if (kAudioQueueLimit - client.available >= g_audio_queue_frames) {
+        if (client.queued || now - client.last_activity_ns < 250000000u) continue;
+        client.available = kAudioQueueLimit;
+      }
+      --client.available;
+      client.last_activity_ns = now;
+      ++g_audio_callbacks;
+      if (!Wr32(g_audio_worker_code + kAudioWorkerCall, client.callback) ||
+          !Wr32(g_audio_worker_code + kAudioWorkerCall + 4u, client.wrapped_arg)) {
+        return Invalid();
+      }
+      return g_audio_worker_code + kAudioWorkerCall;
     }
-    const uint32_t native = r360_guest_thread_create(entry, 0, 0x10000u, 0);
-    if (!native) return;
-    if (!PrepareThreadObjects(native, entry, 0, 0)) {
-      r360_guest_thread_terminate(native, 0);
+    const uint64_t deadline = any ? g_audio_origin_ns + (g_audio_frames_played + 1u) * 16000000u / 3u + 1u
+                                  : r360_guest_clock_ns() + 50000000u;
+    if (GuestFiberSleepUntil(deadline)) continue;
+    if (!GuestFiberIdle(deadline)) return WouldBlock(kModuleXboxkrnl, kAudioWorkerWaitOrdinal, 0, 0, 6);
+  }
+}
+
+// The audio worker is an ordinary guest thread, because the callbacks block
+// (XAudio's waits for the title's mixer thread to finish a frame):
+//   loop: bl <AudioWorkerWait>; lwz r11,0(r3); lwz r3,4(r3); mtctr r11; bctrl; b loop
+bool StartAudioWorker() {
+  if (!g_audio_worker_code) {
+    // A page of its own: writes to executable pages discard translated code.
+    const uint32_t block = PoolAlloc(kPageSize * 3u, kPageSize);
+    if (!block) return false;
+    const uint32_t code = block + kPageSize;
+    const uint32_t program[] = {0x48000001u | kAudioWorkerThunk, 0x81630000u, 0x80630004u,
+                                0x7D6903A6u, 0x4E800421u, 0x4BFFFFECu};
+    for (uint32_t i = 0; i < std::size(program); ++i) {
+      if (!Wr32(code + i * 4u, program[i])) return false;
+    }
+    if (!Wr32(code + kAudioWorkerThunk, 0x4E800020u) ||
+        !ProtectSparseGuestMemory(code, 1, kGuestRead | kGuestExecute) ||
+        !RegisterKernelImportThunk(code + kAudioWorkerThunk, kModuleXboxkrnl, kAudioWorkerWaitOrdinal, false, 0)) {
+      return false;
+    }
+    g_audio_worker_code = code;
+  }
+  const uint32_t native = r360_guest_thread_create(g_audio_worker_code, 0, 0x10000u, 0);
+  if (!native) return false;
+  if (!PrepareThreadObjects(native, g_audio_worker_code, 0, 0)) {
+    r360_guest_thread_terminate(native, 0);
+    return false;
+  }
+  g_audio_thread = native;
+  return true;
+}
+
+}  // namespace
+
+// Starts the audio worker with the first client.
+void PumpAudioClients() {
+  if (g_audio_thread) return;
+  for (const auto& client : g_audio_clients) {
+    if (client.used && client.callback) {
+      StartAudioWorker();
       return;
     }
-    r360_guest_thread_suspend(native);
-    g_audio_thread = native;
   }
-  const uint32_t stack_top = r360_guest_thread_stack_top(g_audio_thread);
-  const uint32_t pcr = r360_guest_thread_pcr(g_audio_thread);
-  const uint32_t caller_r13 = g_caller_r13, caller_lr = g_caller_lr,
-                 caller_r1 = g_caller_r1;
-  // A few callbacks per poll keep the initial 64-frame burst from stalling
-  // the interrupted thread.
-  for (uint32_t round = 0; round < 4u; ++round) {
-    bool pumped = false;
-    for (auto& client : g_audio_clients) {
-      if (!client.used || !client.callback || !client.available) continue;
-      --client.available;
-      RunGuestInterrupt(client.callback, client.wrapped_arg, 0, stack_top, pcr);
-      ++g_audio_callbacks;
-      pumped = true;
-    }
-    if (!pumped) break;
-  }
-  g_caller_r13 = caller_r13;
-  g_caller_lr = caller_lr;
-  g_caller_r1 = caller_r1;
+}
+
+// Guest-clock time at which this file next has something to deliver (the
+// next vblank): a spinning guest waits no longer than this in one step.
+uint64_t GuestNextInterruptNs() {
+  return g_graphics_interrupt_callback ? g_last_vblank_ns + kVblankPeriodNs : UINT64_MAX;
+}
+uint32_t GuestInterruptPollAddress() {
+  return uint32_t(reinterpret_cast<uintptr_t>(&g_interrupt_poll));
 }
 
 void MaybeDeliverGuestInterrupts() {
@@ -5878,9 +5987,7 @@ bool WriteXmaMmio(uint32_t address, uint32_t value) {
     }
   };
   if (index >= kXmaContext0Kick && index < kXmaContext0Kick + 10u) {
-    for_each_context(kXmaContext0Kick, [](uint32_t c) { XmaEnabledContexts().insert(c); });
-  } else if (index >= kXmaContext0Lock && index < kXmaContext0Lock + 10u) {
-    for_each_context(kXmaContext0Lock, [](uint32_t c) { XmaEnabledContexts().erase(c); });
+    for_each_context(kXmaContext0Kick, [](uint32_t c) { XmaDecodeContext(XmaContextIndex(c), c); });
   } else if (index >= kXmaContext0Clear && index < kXmaContext0Clear + 10u) {
     for_each_context(kXmaContext0Clear, [](uint32_t c) {
       XmaSet(c, kXmaInput0Valid, 0);
@@ -5888,6 +5995,7 @@ bool WriteXmaMmio(uint32_t address, uint32_t value) {
       XmaSet(c, kXmaOutputValid, 0);
       XmaSet(c, kXmaOutputReadOffset, 0);
       XmaSet(c, kXmaOutputWriteOffset, 0);
+      XmaResetContext(XmaContextIndex(c));
     });
   }
   return true;
@@ -5897,12 +6005,17 @@ void DeliverGuestInterruptsNow() {
   if (!GuestFibersActive() || GuestInterruptActive()) return;
   GuestFiberHostYieldIfDue();
   PumpAudioClients();
+  // Waits that end by time alone (timer objects) are retried now and then.
+  if (const uint64_t ms = MonotonicMillis(); ms - g_last_retry_ms >= 2u) {
+    g_last_retry_ms = ms;
+    GuestFiberNoteProgress();
+  }
   if (!g_graphics_interrupt_callback) return;
   TitleGpuPump();
   uint32_t cpu_mask = 0;
   const uint32_t cp_interrupts = TitleGpuTakePendingInterrupts(&cpu_mask);
-  const uint64_t now = MonotonicMillis();
-  const bool vblank = now - g_last_vblank_ms >= 16u;
+  const uint64_t now = r360_guest_clock_ns();
+  const bool vblank = now - g_last_vblank_ns >= kVblankPeriodNs;
   if (!vblank && !cp_interrupts) return;
   if (!g_interrupt_thread) {
     const uint32_t native =
@@ -5935,7 +6048,10 @@ void DeliverGuestInterruptsNow() {
     }
   }
   if (vblank) {
-    g_last_vblank_ms = now;
+    // Keep to the 60 Hz beat when delivered late; skip the beats a stall
+    // missed.
+    g_last_vblank_ns += kVblankPeriodNs;
+    if (now - g_last_vblank_ns >= kVblankPeriodNs) g_last_vblank_ns = now;
     Wr8(pcr + 0x10Cu, 2u);  // GraphicsSystem::MarkVblank dispatches on CPU 2
     RunGuestInterrupt(g_graphics_interrupt_callback, 0u,
                       g_graphics_interrupt_user_data, stack_top, pcr);
@@ -5983,7 +6099,7 @@ void ResetExtendedKernelServices() {
   g_uptime_origin_ms = 0;
   g_graphics_interrupt_callback = g_graphics_interrupt_user_data = 0;
   g_interrupt_thread = 0;
-  g_last_vblank_ms = 0;
+  g_last_vblank_ns = 0;
   g_interrupt_poll = g_vblank_interrupts = g_cp_interrupts = 0;
   g_thread_waits.clear();
   g_thread_polls.clear();
@@ -6009,8 +6125,8 @@ void ResetExtendedKernelServices() {
   ThreadAffinity().clear();
   g_kernel_module_handles = {};
   g_audio_clients = {};
-  g_audio_origin_ms = g_audio_frames_played = 0;
-  g_audio_thread = g_audio_callbacks = 0;
+  g_audio_origin_ns = g_audio_frames_played = 0;
+  g_audio_thread = g_audio_callbacks = g_audio_worker_code = 0;
   TitleProfileSettings().clear();
   LaunchData().clear();
   g_launch_data_present = false;
@@ -6020,7 +6136,8 @@ void ResetExtendedKernelServices() {
   g_pending_stack_pointer_valid = false;
   g_xma_context_base = 0;
   g_xma_context_used = {};
-  XmaEnabledContexts().clear();
+  XmaResetAll();
+  AudioOutputReset();
   XmaRegisters().assign(kXmaRegisterCount, 0u);
   XmaRegisters()[kXmaNextContextIndex] = 1u;
   NotifyListeners().clear();
@@ -6211,6 +6328,15 @@ uint32_t r360_xam_dialog_answer(uint32_t button) {
   }
   r360k::GuestFiberNoteProgress();
   return 1;
+}
+
+// The motor speeds the title last set (XamInputSetState): left (strong) in the
+// high half, right (weak) in the low half.
+R360_WASM_EXPORT("r360_input_vibration")
+uint32_t r360_input_vibration(uint32_t user_index) {
+  if (user_index >= 4) return 0;
+  const auto& pad = r360k::Input()[user_index];
+  return (uint32_t(pad.vibration_left) << 16) | pad.vibration_right;
 }
 
 R360_WASM_EXPORT("r360_input_set_gamepad")
@@ -6407,6 +6533,11 @@ uint32_t r360_kernel_thread_poll(uint32_t thread, uint32_t field) {
 }
 R360_WASM_EXPORT("r360_kernel_audio_callbacks")
 uint32_t r360_kernel_audio_callbacks() { return r360k::g_audio_callbacks; }
+// Sound rendered ahead of what is heard, in frames of 256 samples (5.3 ms).
+R360_WASM_EXPORT("r360_audio_set_queue_frames")
+void r360_audio_set_queue_frames(uint32_t frames) {
+  r360k::g_audio_queue_frames = std::clamp(frames, 2u, r360k::kAudioQueueLimit);
+}
 R360_WASM_EXPORT("r360_kernel_cp_interrupts")
 uint32_t r360_kernel_cp_interrupts() { return r360k::g_cp_interrupts; }
 R360_WASM_EXPORT("r360_kernel_graphics_interrupt_callback")

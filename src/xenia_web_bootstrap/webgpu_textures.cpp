@@ -385,6 +385,7 @@ struct Texture {
   uint64_t host_bytes = 0;
   uint64_t last_used_frame = 0;
   uint64_t last_used_ms = 0;
+  uint64_t drawn_frame = UINT64_MAX;  // last frame with a draw using it
   uint32_t GetGuestBaseSize() const { return guest_layout.base.level_data_extent_bytes; }
   uint32_t GetGuestMipsSize() const { return guest_layout.mips_total_extent_bytes; }
 };
@@ -712,7 +713,10 @@ bool LoadTextureData(Texture& texture, bool load_base, bool load_mips) {
   // (8 words).
   const uint32_t words = 10 + uint32_t(dispatches.size()) * 14 + uint32_t(copies.size()) * 8;
   uint32_t* w = GpuStream().Begin(kGpuStreamTextureLoad, words);
-  w[0] = texture.id;
+  const bool early = texture.drawn_frame != cache().frame &&
+                     !(level_first == 0 && GpuSharedMemory().WrittenThisFrame(base_offset, base_size)) &&
+                     !(level_last != 0 && GpuSharedMemory().WrittenThisFrame(mips_offset, mips_size));
+  w[0] = texture.id | (early ? kGpuStreamEarlyTextureLoad : 0u);
   w[1] = load_shader;
   w[2] = host_format.expand;
   w[3] = host_buffer_size;
@@ -744,9 +748,14 @@ void MakeUpToDate(Texture& texture) {
   const bool has_mips = texture.key.mip_max_level != 0 && texture.key.mip_page != 0;
   const bool base_outdated = has_base && (!texture.loaded_base || texture.base_pages.Outdated());
   const bool mips_outdated = has_mips && (!texture.loaded_mips || texture.mip_pages.Outdated());
-  if (!base_outdated && !mips_outdated) return;
   Cache& c = cache();
-  if (!LoadTextureData(texture, base_outdated, mips_outdated)) {
+  if (!base_outdated && !mips_outdated) {
+    texture.drawn_frame = c.frame;
+    return;
+  }
+  const bool loaded = LoadTextureData(texture, base_outdated, mips_outdated);
+  texture.drawn_frame = c.frame;
+  if (!loaded) {
     ++c.load_failures;
     return;
   }
@@ -859,6 +868,11 @@ void WebGpuTexturesReset() {
 uint32_t WebGpuSwapTexture(const uint32_t* fetch_constant, uint32_t* host_swizzle) {
   xenos::xe_gpu_texture_fetch_t fetch;
   std::memcpy(&fetch, fetch_constant, sizeof(fetch));
+  // VdSwap passes the front buffer's virtual address (Xenia converts it with
+  // GetPhysicalAddress): the 0xE0000000 view starts one page into physical
+  // memory. Unconverted, the picture came out one tile (32 pixels) right.
+  const uint32_t page = fetch.base_address;
+  fetch.base_address = (page & 0x1FFFFu) + (page >= 0xE0000u ? 1u : 0u);
   TextureKey key;
   BindingInfoFromFetchConstant(fetch, key, nullptr);
   *host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA;

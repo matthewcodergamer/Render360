@@ -58,6 +58,7 @@ native_units() {
 }
 
 source "$ROOT/xenia-ppc-sources.sh"
+COMMON_C=("${XMA_C_FLAGS[@]}" "${COMMON_C[@]}")
 skip_wasm_only() {  # wasm-only units replaced by native/src equivalents
   case "$1" in render360/hir_wasm_jit.cpp) return 0 ;; esac
   return 1

@@ -28,6 +28,8 @@
 namespace r360gpu {
 namespace {
 
+// webgpu_backend.h kGpuStreamEarlyUpload, kGpuStreamEarlyTextureLoad.
+constexpr uint32_t kEarlyUpload = 1u, kEarlyTextureLoad = 0x80000000u;
 constexpr uint32_t GPU_STREAM_UPLOAD = 1, GPU_STREAM_SHADER = 2, GPU_STREAM_PIPELINE = 3,
                    GPU_STREAM_RENDER_TARGETS = 4, GPU_STREAM_DRAW = 5, GPU_STREAM_SWAP = 6,
                    GPU_STREAM_LOAD_SHADER = 7, GPU_STREAM_TEXTURE = 8, GPU_STREAM_TEXTURE_LOAD = 9,
@@ -39,6 +41,7 @@ constexpr uint64_t STAGING_BYTES = 16ull * 1024 * 1024;
 constexpr uint32_t CONSTANT_WINDOW = 4096;
 constexpr uint32_t DRAW_HEADER_WORDS = 26;
 constexpr uint32_t kPassthroughVertexShader = 0x80000000u;  // webgpu_backend.h
+constexpr uint32_t kSameConstants = 0x80000000u;            // webgpu_backend.h
 
 WGPUStringView S(const char* s) { return WGPUStringView{s, s ? std::strlen(s) : 0}; }
 WGPUStringView S(const std::string& s) { return WGPUStringView{s.data(), s.size()}; }
@@ -496,12 +499,15 @@ struct GroupLayout {
 struct PipelineDescription {
   uint32_t vertex_shader, pixel_shader, topology, cull_mode, front_face_cw, depth_compare, depth_write, stencil,
       stencil_masks, color_formats[4], color_write_masks, blend_control[4], depth_format, msaa_samples;
+  int32_t depth_bias;
+  float depth_bias_slope;
 };
 
 struct Pipeline {
   PipelineDescription d{};
   WGPURenderPipeline pipeline = nullptr;
   GroupLayout* layouts[4] = {};
+  uint32_t touches = 0;  // render targets the draws touch: bits 0-3 color, 4 depth
   std::string error;
 };
 
@@ -515,6 +521,13 @@ struct Target {
   uint32_t base = 0, guest_format = 0, msaa = 0, width = 0, height = 0;
   bool depth = false, initialized = false, is64bpp = false;
   uint32_t tile_width = 0, tile_height = 0, pitch_tiles = 0;
+  // EDRAM tiles before the pass's next target, and tile rows it owns.
+  uint32_t tile_limit = 0, owned_rows = 0;
+  // A clear of the whole target, run by the next pass's load operation.
+  bool pending_clear = false;
+  WGPUColor clear_color{0, 0, 0, 0};
+  float clear_depth = 1;
+  uint32_t clear_stencil = 0;
   WGPUTexture texture = nullptr;
   WGPUTextureView view = nullptr;
   WGPUTextureFormat format = WGPUTextureFormat_Undefined;
@@ -552,6 +565,8 @@ class BackendImpl final : public Backend {
   WGPUBuffer shared_memory_ = nullptr, staging_ = nullptr, edram_ = nullptr;
   uint64_t staging_offset_ = 0;
   WGPUCommandEncoder encoder_ = nullptr;
+  WGPUCommandEncoder early_ = nullptr;
+  WGPUShaderModule empty_pixel_shader_ = nullptr;
   WGPURenderPassEncoder pass_ = nullptr;
   struct { WGPURenderPipeline pipeline = nullptr; WGPUBindGroup groups[4] = {}; } pass_state_;
   uint32_t pass_w_ = 0, pass_h_ = 0;
@@ -570,6 +585,8 @@ class BackendImpl final : public Backend {
   WGPUBuffer scratch_ = nullptr;
   uint64_t scratch_size_ = 0;
   std::vector<WGPUBuffer> scratch_retired_;
+  Target* pass_targets_[5] = {};  // of the open render pass: colors, depth
+  uint32_t pass_bottom_[5] = {};       // lowest row its draws reached, by target
   std::vector<Target*> tile_owner_ = std::vector<Target*>(EDRAM_TILES, nullptr);
   Texture* front_ = nullptr;
   uint32_t front_swizzle_ = 0x688;
@@ -742,10 +759,29 @@ class BackendImpl final : public Backend {
     return encoder_;
   }
 
+  // Commands that run before everything recorded since the last submit:
+  // uploads and texture loads the core marked early (webgpu_backend.h
+  // kGpuStreamEarly*) do not split render passes.
+  WGPUCommandEncoder Commands(bool early) {
+    if (!early) {
+      EndPass();
+      return Encoder();
+    }
+    if (!early_) early_ = wgpuDeviceCreateCommandEncoder(device_, nullptr);
+    return early_;
+  }
+
   void Submit() {
     EndPass();
     uniforms_.Flush(queue_);
     indices_.Flush(queue_);
+    if (early_) {
+      WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(early_, nullptr);
+      wgpuQueueSubmit(queue_, 1, &cmd);
+      wgpuCommandBufferRelease(cmd);
+      wgpuCommandEncoderRelease(early_);
+      early_ = nullptr;
+    }
     if (encoder_) {
       WGPUCommandBufferDescriptor d = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
       WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(encoder_, &d);
@@ -1056,14 +1092,18 @@ class BackendImpl final : public Backend {
     rd.primitive.frontFace = d.front_face_cw ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
     rd.multisample.count = 1;
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-    if (ps) {
-      fs.module = ps->module;
+    if (ps || target_count) {
+      // Color targets bound but not drawn to (depth only) need a pixel shader.
+      if (!ps && !empty_pixel_shader_) empty_pixel_shader_ = WgslModule("@fragment fn main(){}", "Render360 depth only");
+      fs.module = ps ? ps->module : empty_pixel_shader_;
       fs.entryPoint = S("main");
       fs.targetCount = target_count;
       fs.targets = targets;
       rd.fragment = &fs;
     }
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+    for (uint32_t i = 0; i < 4; ++i) entry.touches |= uint32_t(((d.color_write_masks >> (i * 4)) & 0xF) != 0) << i;
+    if (d.depth_format && (d.depth_compare != 7 || d.depth_write || (d.stencil & 1))) entry.touches |= 16;
     if (d.depth_format) {
       const uint32_t st = d.stencil;
       const bool on = (st & 1) != 0;
@@ -1089,6 +1129,10 @@ class BackendImpl final : public Backend {
       ds.stencilBack = back;
       ds.stencilReadMask = on ? (d.stencil_masks >> 8) & 0xFF : 0xFF;
       ds.stencilWriteMask = on ? (d.stencil_masks >> 16) & 0xFF : 0;
+      if (d.topology >= 3) {
+        ds.depthBias = d.depth_bias;
+        ds.depthBiasSlopeScale = d.depth_bias_slope;
+      }
       rd.depthStencil = &ds;
     }
     PushScope();
@@ -1179,7 +1223,12 @@ class BackendImpl final : public Backend {
     t->msaa = msaa;
     t->format = depth ? DepthFormat(guest_format) : ColorFormat(guest_format);
     t->width = pitch;
-    t->height = std::max({height, old ? old->height : 0u, 720u});
+    const uint32_t sx = msaa >= 2 ? 2 : 1, sy = msaa >= 1 ? 2 : 1;
+    t->is64bpp = !depth && Is64bpp(guest_format);
+    t->tile_width = (t->is64bpp ? 40 : 80) / sx;
+    t->tile_height = 16 / sy;
+    t->pitch_tiles = (pitch + t->tile_width - 1) / t->tile_width;
+    t->height = height;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.format = t->format;
     td.size = {t->width, t->height, 1};
@@ -1187,20 +1236,21 @@ class BackendImpl final : public Backend {
                WGPUTextureUsage_CopyDst;
     t->texture = wgpuDeviceCreateTexture(device_, &td);
     t->view = wgpuTextureCreateView(t->texture, nullptr);
-    // tileGeometry
-    const uint32_t sx = msaa >= 2 ? 2 : 1, sy = msaa >= 1 ? 2 : 1;
-    t->is64bpp = !depth && Is64bpp(guest_format);
-    t->tile_width = (t->is64bpp ? 40 : 80) / sx;
-    t->tile_height = 16 / sy;
-    t->pitch_tiles = (pitch + t->tile_width - 1) / t->tile_width;
     if (old) {
       EndPass();
       WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
       src.texture = old->texture;
       dst.texture = t->texture;
       WGPUExtent3D size{old->width, old->height, 1};
-      wgpuCommandEncoderCopyTextureToTexture(Encoder(), &src, &dst, &size);
-      t->initialized = old->initialized;
+      t->pending_clear = old->pending_clear;
+      t->clear_color = old->clear_color;
+      t->clear_depth = old->clear_depth;
+      t->clear_stencil = old->clear_stencil;
+      t->owned_rows = old->owned_rows;
+      if (!depth && !old->pending_clear) {  // depth contents cannot be copied into a taller texture
+        wgpuCommandEncoderCopyTextureToTexture(Encoder(), &src, &dst, &size);
+        t->initialized = old->initialized;
+      }
       for (auto& owner : tile_owner_) if (owner == old) owner = t.get();
       if (front_ == nullptr) {}
       // The old texture is referenced by the recorded copy; release after submit.
@@ -1212,77 +1262,149 @@ class BackendImpl final : public Backend {
     return raw;
   }
 
+  // The render target owns the EDRAM tiles a draw can write: rows up to
+  // `height` pixels, but not those of the pass's other targets (Xenia
+  // RenderTargetCache::Update), however far below them the viewport reaches.
   void Own(Target* t, uint32_t height) {
-    const uint32_t rows = (std::min(height, t->height) + t->tile_height - 1) / t->tile_height;
-    for (uint32_t r = 0; r < rows; ++r)
-      for (uint32_t c = 0; c < t->pitch_tiles; ++c) tile_owner_[(t->base + r * t->pitch_tiles + c) % EDRAM_TILES] = t;
+    const uint32_t rows = std::min((std::min(height, t->height) + t->tile_height - 1) / t->tile_height,
+                                   (t->tile_limit + t->pitch_tiles - 1) / t->pitch_tiles);
+    if (rows <= t->owned_rows) return;  // since then no other target took any
+    const uint32_t end = std::min(rows * t->pitch_tiles, t->tile_limit);
+    for (uint32_t i = t->owned_rows * t->pitch_tiles; i < end; ++i) {
+      Target*& owner = tile_owner_[(t->base + i) % EDRAM_TILES];
+      if (owner == t) continue;
+      if (owner) owner->owned_rows = 0;
+      owner = t;
+    }
+    t->owned_rows = rows;
+  }
+
+  // Render pass attachments of a target: its contents, or the clear it waits for.
+  WGPURenderPassColorAttachment ColorAttachment(Target* t) {
+    WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    a.view = t->view;
+    a.loadOp = t->initialized && !t->pending_clear ? WGPULoadOp_Load : WGPULoadOp_Clear;
+    a.clearValue = t->pending_clear ? t->clear_color : WGPUColor{0, 0, 0, 0};
+    a.storeOp = WGPUStoreOp_Store;
+    t->initialized = true;
+    t->pending_clear = false;
+    return a;
+  }
+  WGPURenderPassDepthStencilAttachment DepthAttachment(Target* t) {
+    WGPURenderPassDepthStencilAttachment a = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    a.view = t->view;
+    a.depthLoadOp = a.stencilLoadOp = t->initialized && !t->pending_clear ? WGPULoadOp_Load : WGPULoadOp_Clear;
+    a.depthClearValue = t->pending_clear ? t->clear_depth : 1.0f;
+    a.stencilClearValue = t->pending_clear ? t->clear_stencil : 0u;
+    a.depthStoreOp = a.stencilStoreOp = WGPUStoreOp_Store;
+    t->initialized = true;
+    t->pending_clear = false;
+    return a;
+  }
+  // A render pass on one target.
+  WGPURenderPassEncoder TargetPass(Target* t) {
+    WGPURenderPassDescriptor pd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    WGPURenderPassDepthStencilAttachment depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    if (t->depth) {
+      depth = DepthAttachment(t);
+      pd.depthStencilAttachment = &depth;
+    } else {
+      color = ColorAttachment(t);
+      pd.colorAttachmentCount = 1;
+      pd.colorAttachments = &color;
+    }
+    return wgpuCommandEncoderBeginRenderPass(Encoder(), &pd);
+  }
+  // Runs the clear a target still waits for.
+  void FlushClear(Target* t) {
+    if (!t->pending_clear) return;
+    EndPass();
+    WGPURenderPassEncoder pass = TargetPass(t);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
   }
 
   WGPURenderPassEncoder BeginPass() {
     if (pass_) return pass_;
     if (!have_bound_ || !bound_.surface_pitch) return nullptr;
     const RenderTargetsKey& k = bound_;
+    // The pass's targets, all of one size.
+    Target* targets[5] = {};
+    for (uint32_t height = k.height, again = 1; again;) {
+      again = 0;
+      for (int i = 0; i < 5; ++i) {
+        const uint32_t base = i < 4 ? k.color_base[i] : k.depth_base;
+        if (base == 0xFFFFFFFFu) continue;
+        targets[i] = GetTarget(base, i < 4 ? k.color_format[i] : k.depth_format, i == 4, k.surface_pitch, height, k.msaa);
+        if (targets[i]->height > height) {
+          height = targets[i]->height;
+          again = 1;
+        }
+      }
+    }
     WGPURenderPassColorAttachment colors[4];
     size_t color_count = 0;
-    std::vector<Target*> used;
-    for (int i = 0; i < 4; ++i) {
-      if (k.color_base[i] == 0xFFFFFFFFu) continue;
-      Target* t = GetTarget(k.color_base[i], k.color_format[i], false, k.surface_pitch, k.height, k.msaa);
-      while (color_count < size_t(i)) {
-        colors[color_count] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-        ++color_count;
-      }
-      WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-      a.view = t->view;
-      a.loadOp = t->initialized ? WGPULoadOp_Load : WGPULoadOp_Clear;
-      a.clearValue = {0, 0, 0, 0};
-      a.storeOp = WGPUStoreOp_Store;
-      colors[color_count++] = a;
-      used.push_back(t);
-    }
+    WGPURenderPassDepthStencilAttachment ds = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
     WGPURenderPassDescriptor pd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    const Target* any = nullptr;
+    for (int i = 0; i < 5; ++i) {
+      Target* t = targets[i];
+      if (!t) continue;
+      any = t;
+      t->tile_limit = EDRAM_TILES;
+      for (const Target* o : targets) {
+        if (!o || o == t) continue;
+        const uint32_t distance = (o->base - t->base + EDRAM_TILES) % EDRAM_TILES;
+        t->tile_limit = std::min(t->tile_limit, distance ? distance : uint32_t(EDRAM_TILES));
+      }
+      if (i == 4) {
+        ds = DepthAttachment(t);
+        pd.depthStencilAttachment = &ds;
+        continue;
+      }
+      while (color_count < size_t(i)) colors[color_count++] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+      colors[color_count++] = ColorAttachment(t);
+    }
+    if (!any) return nullptr;
     pd.colorAttachmentCount = color_count;
     pd.colorAttachments = colors;
-    WGPURenderPassDepthStencilAttachment ds = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    if (k.depth_base != 0xFFFFFFFFu) {
-      Target* d = GetTarget(k.depth_base, k.depth_format, true, k.surface_pitch, k.height, k.msaa);
-      ds.view = d->view;
-      ds.depthLoadOp = d->initialized ? WGPULoadOp_Load : WGPULoadOp_Clear;
-      ds.depthClearValue = 1;
-      ds.depthStoreOp = WGPUStoreOp_Store;
-      ds.stencilLoadOp = d->initialized ? WGPULoadOp_Load : WGPULoadOp_Clear;
-      ds.stencilClearValue = 0;
-      ds.stencilStoreOp = WGPUStoreOp_Store;
-      pd.depthStencilAttachment = &ds;
-      used.push_back(d);
-    }
-    if (used.empty()) return nullptr;
-    pass_w_ = used[0]->width;
-    pass_h_ = UINT32_MAX;
-    for (Target* t : used) {
-      t->initialized = true;
-      Own(t, k.height);
-      pass_h_ = std::min(pass_h_, t->height);
-    }
+    std::copy(targets, targets + 5, pass_targets_);
+    std::fill(pass_bottom_, pass_bottom_ + 5, 0u);
+    pass_w_ = any->width;
+    pass_h_ = any->height;
     pass_ = wgpuCommandEncoderBeginRenderPass(Encoder(), &pd);
     pass_state_ = {};
     ++stats_.render_passes;
     return pass_;
   }
 
+  std::vector<uint32_t> last_constants_[5];
+
   void Draw(const uint32_t* p, uint32_t n) {
     if (n < DRAW_HEADER_WORDS) { ++stats_.skipped_draws; return; }
+    // Constant blocks first: a block flagged kSameConstants is the previous
+    // draw's, even when that draw was skipped.
+    uint32_t counts[5];
+    uint32_t o = DRAW_HEADER_WORDS;
+    for (int i = 0; i < 5; ++i) {
+      counts[i] = p[16 + i] & ~kSameConstants;
+      if (p[16 + i] & kSameConstants) {
+        last_constants_[i].resize(counts[i]);
+        continue;
+      }
+      if (uint64_t(o) + counts[i] > n) { ++stats_.skipped_draws; return; }
+      last_constants_[i].assign(p + o, p + o + counts[i]);
+      o += counts[i];
+    }
     auto it = pipelines_.find(p[0]);
     if (it == pipelines_.end() || !it->second.pipeline) { ++stats_.skipped_draws; return; }
     Pipeline& entry = it->second;
-    const uint32_t counts[5] = {p[16], p[17], p[18], p[19], p[20]};
     const uint32_t index_format = p[21], vertex_count = p[22], binding_words = p[25];
-    uint32_t o = DRAW_HEADER_WORDS;
     const uint32_t* constants[5];
     uint64_t total = 0;
     for (int i = 0; i < 5; ++i) {
-      constants[i] = p + o;
-      o += counts[i];
+      constants[i] = last_constants_[i].data();
       total += ((counts[i] * 4ull) + uniforms_.align - 1) & ~uint64_t(uniforms_.align - 1);
     }
     const uint32_t* binding = p + o;
@@ -1311,6 +1433,12 @@ class BackendImpl final : public Backend {
     const int64_t sx = std::min<int64_t>(p[7], W), sy = std::min<int64_t>(p[8], H);
     const int64_t sw = std::min<int64_t>(p[9], W - sx), sh = std::min<int64_t>(p[10], H - sy);
     if (vw <= 0 || vh <= 0 || sw <= 0 || sh <= 0) { ++stats_.skipped_draws; return; }
+    const uint32_t bottom = uint32_t(std::min(sy + sh, vy + vh));
+    for (uint32_t i = 0, touches = entry.touches; touches; ++i, touches >>= 1) {
+      if (!(touches & 1) || bottom <= pass_bottom_[i] || !pass_targets_[i]) continue;
+      pass_bottom_[i] = bottom;
+      Own(pass_targets_[i], bottom);
+    }
     if (pass_state_.pipeline != entry.pipeline) {
       wgpuRenderPassEncoderSetPipeline(pass, entry.pipeline);
       pass_state_.pipeline = entry.pipeline;
@@ -1566,7 +1694,8 @@ class BackendImpl final : public Backend {
   }
 
   void LoadTexture(const uint32_t* p, uint32_t n) {
-    const uint32_t id = p[0], shader_index = p[1], expand = p[2], buffer_size = p[3], base_offset = p[4],
+    const bool early = (p[0] & kEarlyTextureLoad) != 0;
+    const uint32_t id = p[0] & ~kEarlyTextureLoad, shader_index = p[1], expand = p[2], buffer_size = p[3], base_offset = p[4],
                    base_size = p[5], mips_offset = p[6], mips_size = p[7], dispatch_count = p[8], copy_count = p[9];
     auto t = textures_.find(id);
     auto sh = load_shaders_.find(shader_index);
@@ -1575,7 +1704,6 @@ class BackendImpl final : public Backend {
       ++stats_.texture_load_failures;
       return;
     }
-    EndPass();
     const bool expanded = expand >= 1 && expand <= 4;
     const uint64_t scratch_bytes = uint64_t(buffer_size) * (expanded ? 3 : 1) + 256;
     if (!scratch_ || scratch_size_ < scratch_bytes) {
@@ -1590,7 +1718,8 @@ class BackendImpl final : public Backend {
         base_size ? BufferGroup(sh->second.layouts[1], shared_memory_, base_offset, base_size) : nullptr,
         mips_size ? BufferGroup(sh->second.layouts[1], shared_memory_, mips_offset, mips_size) : nullptr};
     WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(Encoder(), &cpd);
+    WGPUCommandEncoder encoder = Commands(early);
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, &cpd);
     wgpuComputePassEncoderSetPipeline(pass, sh->second.pipeline);
     wgpuComputePassEncoderSetBindGroup(pass, 0, dest, 0, nullptr);
     uint32_t o = 10;
@@ -1605,7 +1734,7 @@ class BackendImpl final : public Backend {
     wgpuComputePassEncoderRelease(pass);
     WGPUBuffer copy_source = scratch_;
     uint64_t scale = 1, copy_base = 0;
-    if (expand) ExpandTexels(expand, buffer_size, &copy_source, &scale, &copy_base);
+    if (expand) ExpandTexels(encoder, expand, buffer_size, &copy_source, &scale, &copy_base);
     for (uint32_t c = 0; c < copy_count; ++c, o += 8) {
       const uint32_t offset = p[o], bytes_per_row = p[o + 1], rows_per_image = p[o + 2], mip = p[o + 3],
                      layers = p[o + 4], width = p[o + 5], height = p[o + 6], depth = p[o + 7];
@@ -1618,14 +1747,14 @@ class BackendImpl final : public Backend {
       dst.texture = t->second.texture;
       dst.mipLevel = mip;
       WGPUExtent3D size{width, height, t->second.dimension == 1 ? depth : layers};
-      wgpuCommandEncoderCopyBufferToTexture(Encoder(), &src, &dst, &size);
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &src, &dst, &size);
     }
     wgpuBindGroupRelease(dest);
     for (WGPUBindGroup s : sources) if (s) wgpuBindGroupRelease(s);
     ++stats_.texture_loads;
   }
 
-  void ExpandTexels(uint32_t mode, uint32_t buffer_size, WGPUBuffer* buffer, uint64_t* scale, uint64_t* base) {
+  void ExpandTexels(WGPUCommandEncoder encoder, uint32_t mode, uint32_t buffer_size, WGPUBuffer* buffer, uint64_t* scale, uint64_t* base) {
     WGPUComputePipeline& pipeline = expand_pipelines_[mode];
     if (!pipeline) {
       WGPUShaderModule module = WgslModule(ExpandShader(mode), "Render360 texel expand");
@@ -1645,7 +1774,7 @@ class BackendImpl final : public Backend {
     gd.entries = e;
     WGPUBindGroup group = wgpuDeviceCreateBindGroup(device_, &gd);
     WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(Encoder(), &cpd);
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, &cpd);
     wgpuComputePassEncoderSetPipeline(pass, pipeline);
     wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
     const uint32_t groups = (buffer_size / 4 + 63) / 64;
@@ -1672,64 +1801,72 @@ class BackendImpl final : public Backend {
 
   void DumpEdram(const uint32_t* p) {
     const uint32_t base = p[0], row_length = p[1], rows = p[2], pitch = p[3];
-    std::vector<Target*> owners;
-    for (uint32_t r = 0; r < rows; ++r)
+    // Runs of tile rows with the same owners.
+    struct Run { uint32_t row, rows; std::vector<Target*> owners; };
+    std::vector<Run> runs;
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<Target*> owners;
       for (uint32_t c = 0; c < row_length; ++c) {
         Target* o = tile_owner_[(base + r * pitch + c) % EDRAM_TILES];
         if (o && std::find(owners.begin(), owners.end(), o) == owners.end()) owners.push_back(o);
       }
-    if (owners.empty()) return;
-    EndPass();
-    for (Target* t : owners) {
-      const uint32_t delta = (base - t->base + EDRAM_TILES) % EDRAM_TILES;
-      const uint32_t row0 = delta / t->pitch_tiles, col0 = delta % t->pitch_tiles;
-      const uint32_t x0 = col0 * t->tile_width, y0 = row0 * t->tile_height;
-      const int64_t width = std::min<int64_t>(int64_t(t->width) - x0, int64_t(std::max(row_length, 1u)) * t->tile_width);
-      const int64_t height = std::min<int64_t>(int64_t(t->height) - y0, int64_t(rows) * t->tile_height);
-      if (width <= 0 || height <= 0) continue;
-      WGPUComputePipeline pipeline = DumpPipeline(t->depth);
-      const uint32_t constants[12] = {t->base, t->pitch_tiles, t->msaa, t->guest_format, x0, y0, uint32_t(width),
-                                      uint32_t(height), t->is64bpp ? 1u : 0u,
-                                      DepthFormat(t->guest_format) == WGPUTextureFormat_Depth32FloatStencil8 ? 1u : 0u,
-                                      0, 0};
-      if (!uniforms_.Fits(sizeof(constants))) Submit();
-      const uint32_t offset = uniforms_.Push(constants, sizeof(constants));
-      std::vector<WGPUBindGroupEntry> e(2, WGPU_BIND_GROUP_ENTRY_INIT);
-      e[0].binding = 0; e[0].buffer = edram_; e[0].size = WGPU_WHOLE_SIZE;
-      e[1].binding = 1; e[1].buffer = uniforms_.buffer; e[1].offset = offset; e[1].size = 48;
-      std::vector<WGPUTextureView> views;
-      if (t->depth) {
-        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-        vd.aspect = WGPUTextureAspect_DepthOnly;
-        views.push_back(wgpuTextureCreateView(t->texture, &vd));
-        vd.aspect = WGPUTextureAspect_StencilOnly;
-        views.push_back(wgpuTextureCreateView(t->texture, &vd));
-        WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT, d3 = WGPU_BIND_GROUP_ENTRY_INIT;
-        d2.binding = 2; d2.textureView = views[0];
-        d3.binding = 3; d3.textureView = views[1];
-        e.push_back(d2);
-        e.push_back(d3);
-      } else {
-        WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT;
-        d2.binding = 2; d2.textureView = t->view;
-        e.push_back(d2);
-      }
-      WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-      gd.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
-      gd.entryCount = e.size();
-      gd.entries = e.data();
-      WGPUBindGroup group = wgpuDeviceCreateBindGroup(device_, &gd);
-      WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(Encoder(), &cpd);
-      wgpuComputePassEncoderSetPipeline(pass, pipeline);
-      wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
-      wgpuComputePassEncoderDispatchWorkgroups(pass, uint32_t((width + 7) / 8), uint32_t((height + 7) / 8), 1);
-      wgpuComputePassEncoderEnd(pass);
-      wgpuComputePassEncoderRelease(pass);
-      wgpuBindGroupRelease(group);
-      for (auto v : views) wgpuTextureViewRelease(v);
-      ++stats_.dumps;
+      if (!runs.empty() && runs.back().owners == owners) ++runs.back().rows;
+      else runs.push_back({r, 1, std::move(owners)});
     }
+    EndPass();
+    for (const Run& run : runs)
+      for (Target* t : run.owners) DumpTarget(t, (base + run.row * pitch) % EDRAM_TILES, row_length, run.rows);
+  }
+  void DumpTarget(Target* t, uint32_t base, uint32_t row_length, uint32_t rows) {
+    const uint32_t delta = (base - t->base + EDRAM_TILES) % EDRAM_TILES;
+    const uint32_t row0 = delta / t->pitch_tiles, col0 = delta % t->pitch_tiles;
+    const uint32_t x0 = col0 * t->tile_width, y0 = row0 * t->tile_height;
+    const int64_t width = std::min<int64_t>(int64_t(t->width) - x0, int64_t(std::max(row_length, 1u)) * t->tile_width);
+    const int64_t height = std::min<int64_t>(int64_t(t->height) - y0, int64_t(rows) * t->tile_height);
+    if (width <= 0 || height <= 0) return;
+    FlushClear(t);
+    WGPUComputePipeline pipeline = DumpPipeline(t->depth);
+    const uint32_t constants[12] = {t->base, t->pitch_tiles, t->msaa, t->guest_format, x0, y0, uint32_t(width),
+                                    uint32_t(height), t->is64bpp ? 1u : 0u,
+                                    DepthFormat(t->guest_format) == WGPUTextureFormat_Depth32FloatStencil8 ? 1u : 0u,
+                                    0, 0};
+    if (!uniforms_.Fits(sizeof(constants))) Submit();
+    const uint32_t offset = uniforms_.Push(constants, sizeof(constants));
+    std::vector<WGPUBindGroupEntry> e(2, WGPU_BIND_GROUP_ENTRY_INIT);
+    e[0].binding = 0; e[0].buffer = edram_; e[0].size = WGPU_WHOLE_SIZE;
+    e[1].binding = 1; e[1].buffer = uniforms_.buffer; e[1].offset = offset; e[1].size = 48;
+    std::vector<WGPUTextureView> views;
+    if (t->depth) {
+      WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+      vd.aspect = WGPUTextureAspect_DepthOnly;
+      views.push_back(wgpuTextureCreateView(t->texture, &vd));
+      vd.aspect = WGPUTextureAspect_StencilOnly;
+      views.push_back(wgpuTextureCreateView(t->texture, &vd));
+      WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT, d3 = WGPU_BIND_GROUP_ENTRY_INIT;
+      d2.binding = 2; d2.textureView = views[0];
+      d3.binding = 3; d3.textureView = views[1];
+      e.push_back(d2);
+      e.push_back(d3);
+    } else {
+      WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT;
+      d2.binding = 2; d2.textureView = t->view;
+      e.push_back(d2);
+    }
+    WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    gd.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
+    gd.entryCount = e.size();
+    gd.entries = e.data();
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(device_, &gd);
+    WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(Encoder(), &cpd);
+    wgpuComputePassEncoderSetPipeline(pass, pipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, uint32_t((width + 7) / 8), uint32_t((height + 7) / 8), 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    wgpuBindGroupRelease(group);
+    for (auto v : views) wgpuTextureViewRelease(v);
+    ++stats_.dumps;
   }
 
   void Resolve(const uint32_t* p) {
@@ -1838,42 +1975,23 @@ class BackendImpl final : public Backend {
       } else {
         color = ColorClearValue(format, lo, hi);
       }
-      WGPURenderPassDescriptor pd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-      WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-      WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-      if (is_depth) {
-        da.view = t->view;
-        da.depthLoadOp = whole ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        da.depthClearValue = depth_value;
-        da.depthStoreOp = WGPUStoreOp_Store;
-        da.stencilLoadOp = whole ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        da.stencilClearValue = stencil_value;
-        da.stencilStoreOp = WGPUStoreOp_Store;
-        pd.depthStencilAttachment = &da;
+      if (whole) {  // the next pass's load operation
+        t->pending_clear = true;
+        t->clear_color = color;
+        t->clear_depth = depth_value;
+        t->clear_stencil = stencil_value;
       } else {
-        ca.view = t->view;
-        ca.loadOp = whole ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        ca.clearValue = color;
-        ca.storeOp = WGPUStoreOp_Store;
-        pd.colorAttachmentCount = 1;
-        pd.colorAttachments = &ca;
-      }
-      if (!whole) {
         const float words[4] = {is_depth ? depth_value : float(color.r), is_depth ? 0 : float(color.g),
                                 is_depth ? 0 : float(color.b), is_depth ? 0 : float(color.a)};
         if (!uniforms_.Fits(sizeof(words))) Submit();
         const uint32_t at = uniforms_.Push(words, sizeof(words));
         WGPURenderPipeline pipeline = ClearPipeline(t);
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &pd);
+        WGPURenderPassEncoder pass = TargetPass(t);
         wgpuRenderPassEncoderSetPipeline(pass, pipeline);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, clear_group_, 1, &at);
         wgpuRenderPassEncoderSetScissorRect(pass, x0, y0, w, h);
         if (is_depth) wgpuRenderPassEncoderSetStencilReference(pass, stencil_value);
         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
-      } else {
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(Encoder(), &pd);
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
       }
@@ -1883,15 +2001,19 @@ class BackendImpl final : public Backend {
   }
 
   void Upload(uint32_t dest, uint32_t length, const uint8_t* bytes) {
+    const bool early = (dest & kEarlyUpload) != 0;
+    dest &= ~kEarlyUpload;
     if (uint64_t(dest) + length > shared_memory_bytes_) { ++stats_.dropped_uploads; return; }
-    if (staging_offset_ + length > STAGING_BYTES) Submit();
     const uint32_t padded = (length + 3) & ~3u;
-    EndPass();
+    if (padded <= STAGING_BYTES && staging_offset_ + padded > STAGING_BYTES) Submit();
     if (padded > STAGING_BYTES) {
+      // Written directly, before the next submit, so commands recorded earlier
+      // go first unless it is early.
+      if (!early) Submit();
       wgpuQueueWriteBuffer(queue_, shared_memory_, dest, bytes, padded);
     } else {
       wgpuQueueWriteBuffer(queue_, staging_, staging_offset_, bytes, padded);
-      wgpuCommandEncoderCopyBufferToBuffer(Encoder(), staging_, staging_offset_, shared_memory_, dest, padded);
+      wgpuCommandEncoderCopyBufferToBuffer(Commands(early), staging_, staging_offset_, shared_memory_, dest, padded);
       staging_offset_ += padded;
     }
     ++stats_.uploads;

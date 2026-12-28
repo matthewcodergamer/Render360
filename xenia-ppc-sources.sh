@@ -16,6 +16,11 @@ SOURCES=(
   "third_party/glslang/SPIRV/SpvBuilder.cpp"
 )
 
+# Flags of xma_ffmpeg.c (FFmpeg's XMA decoder); in front of the other include
+# paths, which have a config.h of their own.
+XMA_C_FLAGS=(-DHAVE_AV_CONFIG_H -D_USE_MATH_DEFINES -Wno-everything -I"$ROOT/src/xenia_web_bootstrap/ffmpeg"
+  -I"$ROOT/src/xenia_web_bootstrap" -I"$XENIA/third_party/FFmpeg")
+
 # r360_for_each_source CPP_FN C_FN: calls CPP_FN/C_FN with "label" "path" for
 # every translation unit of the bootstrap, in build order.
 r360_for_each_source() {
@@ -31,6 +36,7 @@ r360_for_each_source() {
       "src/xenia/cpu/hir/value.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/hir/value.cc" ;;
       "src/xenia/cpu/ppc/ppc_scanner.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/ppc/ppc_scanner.cc" ;;
       "src/xenia/cpu/ppc/ppc_translator.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/ppc/ppc_translator.cc" ;;
+      "src/xenia/cpu/ppc/ppc_emit_alu.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/ppc/ppc_emit_alu.cc" ;;
       "src/xenia/gpu/draw_util.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/gpu/draw_util.cc" ;;
       "src/xenia/gpu/shader_translator.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/gpu/shader_translator.cc" ;;
       "src/xenia/gpu/shader_interpreter.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/gpu/shader_interpreter.cc" ;;
@@ -40,6 +46,8 @@ r360_for_each_source() {
   
   "$queue_c" "third_party/mspack/lzxd.c" "$XENIA/third_party/mspack/lzxd.c"
   "$queue_c" "third_party/crypto/rijndael-alg-fst.c" "$XENIA/third_party/crypto/rijndael-alg-fst.c"
+  "$queue_c" "render360/xma_ffmpeg.c" "$ROOT/src/xenia_web_bootstrap/xma_ffmpeg.c"
+  "$queue_cpp" "render360/xma_decoder.cpp" "$ROOT/src/xenia_web_bootstrap/xma_decoder.cpp"
   "$queue_cpp" "render360/browser_logging.cpp" "$ROOT/src/xenia_web_bootstrap/browser_logging.cpp"
   "$queue_cpp" "render360/browser_threading_sleep.cpp" "$ROOT/src/xenia_web_bootstrap/browser_threading_sleep.cpp"
   "$queue_cpp" "render360/hir_correctness_executor.cpp" "$OVERLAY/render360/hir_correctness_executor_vmx.cpp"
@@ -75,7 +83,7 @@ r360_for_each_source() {
   "$queue_cpp" "render360/ppc_context_abi_probe.cpp" "$ROOT/src/xenia_web_bootstrap/ppc_context_abi_probe.cpp"
 }
 
-# Number of r360_for_each_source callbacks (SOURCES + 2 C files + Render360 TUs).
+# Number of r360_for_each_source callbacks (SOURCES + C files + Render360 TUs).
 r360_source_count() {
   R360_SOURCE_COUNT=0
   _r360_count() { R360_SOURCE_COUNT=$((R360_SOURCE_COUNT + 1)); }

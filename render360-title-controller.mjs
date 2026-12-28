@@ -452,7 +452,7 @@ export function createTitleImage(defaultXex,{reusable=false}={}){
   };
 }
 
-export async function handoffDefaultXex({core,bootstrap,defaultXex=null,image=null,keepImage=false,hostIo=null,encryptedSecurityKey=null,useDevkitKey=false,entryBytes=8,scanEntryFunction=false,implementedKernelExports={},initialGprs={},installDefaultBrowserHle=true,prepareMainThreadContext=false,guestSliceMs=0,onGuestSlice=null,signal=null}){
+export async function handoffDefaultXex({core,bootstrap,defaultXex=null,image=null,keepImage=false,hostIo=null,encryptedSecurityKey=null,useDevkitKey=false,entryBytes=8,scanEntryFunction=false,implementedKernelExports={},initialGprs={},installDefaultBrowserHle=true,prepareMainThreadContext=false,guestSliceMs=0,onGuestSlice=null,guestResume=null,signal=null}){
   const titleImage=image??createTitleImage(defaultXex);
   defaultXex=null;
   // Everything below reads only the XEX header, never the file's body.
@@ -523,7 +523,7 @@ export async function handoffDefaultXex({core,bootstrap,defaultXex=null,image=nu
   // Hot guest functions run as generated WebAssembly (render360-guest-jit.mjs);
   // globalThis.render360GuestJitMode = 0 keeps everything on the HIR executor.
   if(globalThis.render360GuestJitMode!==0)installGuestJit(bootstrap,{mode:globalThis.render360GuestJitMode||1});
-  const fiberRun=scanEntryFunction?await runWithGuestFibers(bootstrap,()=>scannedEntry()>>>0,{sliceMs:guestSliceMs,onSlice:onGuestSlice,signal,hostIo}):{result:pick(bootstrap,'r360_title_handoff_translate_entry')(entryBytes)>>>0,fibers:null};
+  const fiberRun=scanEntryFunction?await runWithGuestFibers(bootstrap,()=>scannedEntry()>>>0,{sliceMs:guestSliceMs,onSlice:onGuestSlice,signal,hostIo,resume:guestResume}):{result:pick(bootstrap,'r360_title_handoff_translate_entry')(entryBytes)>>>0,fibers:null};
   // A sliced run the user stopped is not a translation failure.
   const stoppedByUser=fiberRun.fibers?.stopped==='aborted';
   const hir=stoppedByUser?1:fiberRun.result>>>0;

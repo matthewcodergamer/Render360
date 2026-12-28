@@ -41,7 +41,7 @@ export class Render360Runtime extends EventTarget{
     this.startTelemetry();return this;
   }
   contract(){return {release:RENDER360_RELEASE,minCoreBuild:REQUIRED_CORE_BUILD,minAbi:REQUIRED_ABI,loadedCoreBuild:this.core?.exports?this.core.buildVersion:null,loadedAbi:this.core?.exports?this.core.abiVersion:null,coreSource:this.core?.source||'loading',stfsExtraction:this.core?.exports?this.core.stfsExtractionMode:'loading',nativeStfsExtraction:Boolean(this.core?.nativeStfsExtraction),inputs:['iso','xex','live','pirs','con'],contentBridge:{...CONTENT_BRIDGE}};}
-  configure(config={}){this.launchConfig={...this.launchConfig,...config};return this.launchConfig;}
+  configure(config={}){this.launchConfig={...this.launchConfig,...config};this.emit('configured',{config:this.launchConfig});return this.launchConfig;}
   bindSource(gameId,file){if(gameId&&file)this.sources.set(gameId,file);}
   getSource(gameId){return this.sources.get(gameId)||null;}
   unbindSource(gameId){this.sources.delete(gameId);}
@@ -85,7 +85,7 @@ export class Render360Runtime extends EventTarget{
     this.emit('bootStage',{stage:'launch',message:`Starting ${game.name}…`,type,fileName:file.name||'',fileSize:file.size||0,titleId:game.titleId||0,mediaId:game.mediaId||0});
     try{
       let result;
-      if(type==='iso'){const {runModernXboxIso}=await isoBridge();result=await runModernXboxIso(file);}
+      if(type==='iso'){const {runModernXboxIso}=await isoBridge();result=await runModernXboxIso(file,launchConfig);}
       else if(['xex','live','pirs','con'].includes(type)){const {runModernXboxContent}=await contentBridge();result=await runModernXboxContent({core:this.core,file,type,config:launchConfig,onStage:event=>{this.emit('bootStage',event);if(event.stage==='blocked')this.emit('runtimeBlocker',event);}});}
       else if(['7z','zip','rar','gz','tar'].includes(type))throw new Error(`${file?.name||'This file'} is a .${type} archive. Extract it first, then add the ISO, XEX or Xbox package (CON/LIVE/PIRS) inside it.`);
       else throw new Error(`${type.toUpperCase()} is not a runnable Render360 source type`);
@@ -94,10 +94,13 @@ export class Render360Runtime extends EventTarget{
   }
   startTelemetry(){clearInterval(this.telemetryTimer);this.telemetryTimer=setInterval(()=>this.sampleTelemetry(),250);}
   sampleTelemetry(){
-    const state=globalThis.render360ModernTitle||null,canvas=document.getElementById('titleFrameCanvas'),generation=canvas?.dataset?.render360Generation??null,now=performance.now();
+    // A running title reports every frame it shows (render360-guest-fibers.mjs),
+    // whichever renderer drew it; this timer only samples four times a second.
+    const now=performance.now(),run=globalThis.render360GuestRun,perf=run&&!run.signal?.aborted?globalThis.render360Perf:null,live=perf?perf.snapshot(now):null;
+    const state=globalThis.render360ModernTitle||null,canvas=document.getElementById('titleFrameCanvas'),generation=perf?(perf.totalPresented?String(perf.totalPresented):null):canvas?.dataset?.render360Generation??null;
     if(generation!==null&&generation!==this.lastGeneration){if(this.lastFrameAt){this.frameTimes.push(now-this.lastFrameAt);if(this.frameTimes.length>90)this.frameTimes.shift();}this.lastFrameAt=now;this.lastGeneration=generation;this.emit('framePresented',{generation:Number(generation)||0,hash:canvas?.dataset?.render360Hash||'',at:now});}
-    const avg=this.frameTimes.length?this.frameTimes.reduce((a,b)=>a+b,0)/this.frameTimes.length:0,fps=avg?1000/avg:0,gpu=state?.gpuTraffic||{},cpu=state?.persistentCpu||{},shaders=state?.shaderRuntime||{};
-    this.emit('telemetry',{fps,frameMs:avg||0,cpuMs:null,gpuMs:null,scale:Number(state?.config?.resolutionScale||1),workerHz:Number(this.workerStats.hz||0),ramBytes:state?.bootstrap?.exports?.memory?.buffer?.byteLength||0,pm4Packets:Number(gpu.packets||0),draws:Number(gpu.draws||0),swaps:Number(gpu.swaps||0),shaderLoads:Number(gpu.shaderLoads||0),threadSlices:Number(cpu.totalSlices||cpu.firstPumpSlices||0),shaderStatus:shaders?.bothExecuted?'executed':shaders?.bothSpirvTranslated?'translated':shaders?.available?'captured':'waiting',blocker:state?.schedulerBlocker||state?.result?.reachedKernelBlocker||(!gpu.submitted&&gpu.ready?gpu:null),realFrame:state?.frontbufferFrame?.realTitleFrameReady===true||gpu.realTitleFrameReady===true,state});
+    const avg=this.frameTimes.length?this.frameTimes.reduce((a,b)=>a+b,0)/this.frameTimes.length:0,fps=live?live.fps:avg?1000/avg:0,gpu=live?{...state?.gpuTraffic,swaps:perf.totalSubmitted,draws:Number(state?.bootstrap?.exports?.r360_xenos_draws?.()||0)>>>0}:state?.gpuTraffic||{},cpu=state?.persistentCpu||{},shaders=state?.shaderRuntime||{};
+    this.emit('telemetry',{fps,frameMs:live?live.frameMs:avg||0,cpuMs:live?.cpuMsPerGuestFrame??null,gpuMs:live?.gpuMsPerSample??null,scale:Number(state?.config?.resolutionScale||1),workerHz:Number(this.workerStats.hz||0),ramBytes:state?.bootstrap?.exports?.memory?.buffer?.byteLength||0,pm4Packets:Number(gpu.packets||0),draws:Number(gpu.draws||0),swaps:Number(gpu.swaps||0),shaderLoads:Number(gpu.shaderLoads||0),threadSlices:Number(cpu.totalSlices||cpu.firstPumpSlices||0),shaderStatus:shaders?.bothExecuted?'executed':shaders?.bothSpirvTranslated?'translated':shaders?.available?'captured':'waiting',blocker:state?.schedulerBlocker||state?.result?.reachedKernelBlocker||(!gpu.submitted&&gpu.ready?gpu:null),realFrame:(perf?.totalPresented||0)>0||state?.frontbufferFrame?.realTitleFrameReady===true||gpu.realTitleFrameReady===true,state});
   }
 }
 function stripExtension(name='Xbox 360 Game'){return String(name).replace(/\.(zip|iso|xex|live|pirs|con)$/i,'').replace(/[._-]+/g,' ').trim()||'Xbox 360 Game';}

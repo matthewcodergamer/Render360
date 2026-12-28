@@ -1,5 +1,6 @@
 // Render360 guest JIT: finalized Xenia HIR -> WebAssembly (see hir_wasm_jit.h).
 #include "hir_wasm_jit.h"
+#include "guest_fibers.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include "xenia/cpu/hir/label.h"
 #include "xenia/cpu/hir/opcodes.h"
 #include "xenia/cpu/hir/value.h"
+#include "hir_vector_semantics.h"
 
 namespace render360::xenia_web {
 
@@ -29,12 +31,17 @@ uint32_t JitEntrySegmentAddress();
 // Guest address of the loop head a generated function last polled at
 // (diagnostics: r360_jit_diag).
 uint32_t JitPollSourceAddress();
-uint32_t SparseGuestPageDirectoryAddress();
+uint32_t SparseGuestLoadBiasAddress();
+uint32_t SparseGuestStoreBiasAddress();
 // Nonzero while a debug store watch (r360_debug_watch) is armed.
 uint32_t JitDebugWatchAddress();
 // Fiber-local expected-return token (SET_RETURN_ADDRESS) the executor keeps.
 uint32_t JitReturnAddressSlot();
 uint32_t JitReturnValidSlot();
+// Guest call depth, and the return address expected at each depth.
+uint32_t JitExecutionDepthAddress();
+uint32_t JitExpectedReturnsAddress();
+uint32_t JitExpectedReturnValidAddress();
 // Target of the direct b/bl at `source` (the executor's fallback for a CALL
 // without a symbol), when it decodes.
 bool JitDecodeDirectCall(uint32_t source, uint32_t* target);
@@ -132,7 +139,7 @@ enum Helper : uint32_t {
   kHState, kHSpillAlloc, kHSpillPop, kHCall, kHCallIndirect, kHSetReturn,
   kHLd8, kHLd16, kHLd32, kHLd64, kHSt8, kHSt16, kHSt32, kHSt64, kHPoll,
   kHClock, kHMemset, kHAtomic, kHSetRounding, kHCallExtern, kHCvtF2I,
-  kHMulHi64, kHFail, kHCallAddr, kHExec, kHLd128, kHSt128, kHelperCount,
+  kHMulHi64, kHFail, kHCallAddr, kHExec, kHLd128, kHSt128, kHFma, kHSaveGprs, kHRestGprs, kHelperCount,
 };
 const std::vector<HelperDef>& Helpers() {
   static const std::vector<HelperDef> defs = {
@@ -163,6 +170,9 @@ const std::vector<HelperDef>& Helpers() {
       {"exec", {kI32, kI32}, {kI32}},
       {"ld128", {kI32, kI32}, {}},
       {"st128", {kI32, kI32}, {}},
+      {"fma", {kF64, kF64, kF64}, {kF64}},
+      {"save_gprs", {kI32, kI32}, {}},
+      {"rest_gprs", {kI32, kI32}, {}},
   };
   return defs;
 }
@@ -191,7 +201,7 @@ enum : uint8_t {
   oI64Add = 0x7C, oI64Sub = 0x7D, oI64Mul = 0x7E, oI64DivS = 0x7F,
   oI64DivU = 0x80, oI64And = 0x83, oI64Or = 0x84, oI64Xor = 0x85,
   oI64Shl = 0x86, oI64ShrS = 0x87, oI64ShrU = 0x88, oI64Rotl = 0x89,
-  oI64Rotr = 0x8A, oF32Abs = 0x8B, oF32Neg = 0x8C, oF32Ceil = 0x8D,
+  oI64Rotr = 0x8A, oF32Abs = 0x8B, oF32Neg = 0x8C, oF32Ceil = 0x8D, oF32Sqrt = 0x91, oF64Sqrt = 0x9F,
   oF32Floor = 0x8E, oF32Trunc = 0x8F, oF32Nearest = 0x90, oF32Add = 0x92,
   oF32Sub = 0x93, oF32Mul = 0x94, oF32Div = 0x95, oF64Abs = 0x99,
   oF64Neg = 0x9A, oF64Ceil = 0x9B, oF64Floor = 0x9C, oF64Trunc = 0x9D,
@@ -250,7 +260,16 @@ constexpr uint32_t kLocPc = 1, kLocBudget = 2, kLocResume = 3, kLocPending = 4,
                    kLocSp = 5, kLocTmp = 6, kLocTmpB = 7, kLocTmp64 = 8,
                    kLocTmp64B = 9, kLocTmpF64 = 10, kLocTmpV = 11, kLocAddr = 12,
                    kLocPage = 13, kLocHost = 14, kLocVal = 15,
-                   kLocResumed = 16, kFixedLocals = 17;
+                   kLocResumed = 16, kLocReplay = 17, kFixedLocals = 18;
+
+uint32_t SourceStart(HIRBuilder* builder) {
+  for (Block* b = builder->first_block(); b; b = b->next) {
+    for (Instr* i = b->instr_head; i; i = i->next) {
+      if (i->opcode && i->opcode->num == xe::cpu::hir::OPCODE_SOURCE_OFFSET) return uint32_t(i->src1.offset);
+    }
+  }
+  return 0;
+}
 
 class Emitter {
  public:
@@ -259,7 +278,8 @@ class Emitter {
   bool Compile(std::vector<uint8_t>* out);
   uint32_t reject_opcode() const { return reject_opcode_; }
   bool uses_exec() const { return uses_exec_; }
-  bool osr_capable() const { return osr_capable_; }
+  std::vector<bool>& entries() { return entries_; }
+  std::vector<std::pair<uint32_t, uint32_t>>& interior() { return interior_; }
 
  private:
   struct Segment {
@@ -313,14 +333,30 @@ class Emitter {
   }
   bool EmitGeneric(Instr* instr, uint32_t source);
   bool EmitVector(Instr* instr, uint32_t source);
+  bool EmitMulAdd(Instr* instr);
+  bool EmitDotProduct(Instr* instr);
+  bool EmitUnpack(Instr* instr);
+  bool EmitPack(Instr* instr);
   void Shuffle(const uint8_t lanes[16]) { Simd(0x0D); code_.raw(lanes, 16); }
+  // Byte order reversed in each 32-bit / 64-bit lane.
+  static constexpr uint8_t kSwap32[16] = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+  static constexpr uint8_t kSwap64[16] = {7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8};
   void V128Const(const uint8_t bytes[16]) { Simd(0x0C); code_.raw(bytes, 16); }
+  void V128Const(const xe::vec128_t& v) { V128Const(v.u8); }
+  void F32(float v) { code_.u8(oF32Const); code_.raw(&v, 4); }
+  void F64(double v) { code_.u8(oF64Const); code_.raw(&v, 8); }
   void ByteSwap32x4() {
     static const uint8_t kLanes[16] = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
     Simd(0x0D); code_.raw(kLanes, 16);  // shuffle(v, v)
   }
   bool EmitNative(Instr* instr, uint32_t k, uint32_t source);
   void If(uint8_t type = kVoid) { code_.u8(oIf); code_.u8(type); ++extra_; }
+  // The branch emitted next is almost never (or almost always) taken. Engines
+  // then move the helper calls of slow paths out of the way and keep values
+  // in registers around them.
+  void Hint(bool likely) { hints_.emplace_back(uint32_t(code_.b.size()), uint8_t(likely)); }
+  void IfUnlikely() { Hint(false); If(); }
+  void BrIfUnlikely(uint32_t depth) { Hint(false); code_.u8(0x0D); code_.u32(depth); }
   void Else() { code_.u8(oElse); }
   void End() { code_.u8(oEnd); --extra_; }
   void BrTo(uint32_t depth) { code_.u8(oBr); code_.u32(depth); }
@@ -347,6 +383,7 @@ class Emitter {
 
   HIRBuilder* builder_;
   Bytes code_;
+  std::vector<std::pair<uint32_t, uint8_t>> hints_;  // code offset, likely
   std::vector<Segment> segments_;
   std::unordered_map<const Block*, uint32_t> block_segment_;
   std::unordered_map<const Value*, uint32_t> locals_;
@@ -359,7 +396,9 @@ class Emitter {
   uint32_t extra_ = 0;
   uint32_t reject_opcode_ = 0;
   bool uses_exec_ = false;
-  bool osr_capable_ = false;
+  std::vector<bool> entries_;
+  std::vector<std::pair<uint32_t, uint32_t>> interior_;
+  void FindEntries();
   uint32_t entry_slot_ = 0, poll_source_ = 0;
   // First guest address in segment k.
   uint32_t SegmentSource(uint32_t k) const {
@@ -369,31 +408,22 @@ class Emitter {
     return 0;
   }
   uint32_t counter_ = 0, fault_ = 0, return_slot_ = 0, return_valid_ = 0, scratch_ = 0;
-  uint32_t page_directory_ = 0;
-  // Inline sparse page walk for an access of `size` bytes at kLocAddr: falls
+  uint32_t load_bias_ = 0, store_bias_ = 0;
+  // Inline lookup (SparseGuest*BiasAddress) for an access of `size` bytes at kLocAddr: falls
   // through with the host address in kLocHost, or branches to the enclosing
   // slow-path block (depth 0) for unmapped/protected/cross-page/MMIO/code
   // pages, which the executor helpers handle.
-  void PageWalk(uint32_t size, bool store, bool int32) {
+  void PageWalk(uint32_t size, bool store) {
     // A debug store watch is reported by the helper: no inline stores.
     if (store && JitDebugWatchAddress()) { code_.u8(0x0C); code_.u32(0); return; }
-    Get(kLocAddr); I32(22); Op(oI32ShrU); I32(2); Op(oI32Shl);
-    Mem(oI32Load, 2, page_directory_); Tee(kLocPage); Op(oI32Eqz); code_.u8(0x0D); code_.u32(0);
-    Get(kLocPage); Get(kLocAddr); I32(12); Op(oI32ShrU); I32(1023); Op(oI32And); I32(20); Op(oI32Mul);
-    Op(oI32Add); Tee(kLocPage);
-    Mem(oI32Load, 2, 0); Tee(kLocHost); Op(oI32Eqz); code_.u8(0x0D); code_.u32(0);
-    Get(kLocPage); Mem(oI32Load, 2, 16); I32(store ? 2 : 1); Op(oI32And); Op(oI32Eqz);
-    code_.u8(0x0D); code_.u32(0);
-    if (store) {  // executable aliases: the helper invalidates translations
-      Get(kLocPage); Mem(oI32Load, 2, 4); Mem(oI32Load, 2, 0); code_.u8(0x0D); code_.u32(0);
+    Get(kLocAddr); I32(10); Op(oI32ShrU); I32(0x3FFFFC); Op(oI32And);
+    Mem(oI32Load, 2, store ? store_bias_ : load_bias_); Tee(kLocHost); Op(oI32Eqz);
+    if (size > 1) {  // not across the page's end
+      Get(kLocAddr); I32(0xFFF); Op(oI32And); I32(int32_t(4096 - size)); Op(oI32GtU);
+      Op(oI32Or);
     }
-    if (int32) {  // Xenos MMIO window
-      Get(kLocAddr); I32(int32_t(0xFFFF0000u)); Op(oI32And); I32(int32_t(0x7FC80000u)); Op(oI32Eq);
-      code_.u8(0x0D); code_.u32(0);
-    }
-    Get(kLocAddr); I32(0xFFF); Op(oI32And); I32(int32_t(4096 - size)); Op(oI32GtU);
-    code_.u8(0x0D); code_.u32(0);
-    Get(kLocHost); Get(kLocAddr); I32(0xFFF); Op(oI32And); Op(oI32Add); Set(kLocHost);
+    BrIfUnlikely(0);
+    Get(kLocHost); Get(kLocAddr); Op(oI32Add); Set(kLocHost);
   }
   // Executor: intra-function control flow drops a pending expected-return
   // token (DiscardPendingGuestReturnMetadata).
@@ -470,7 +500,7 @@ void Emitter::Jump(uint32_t k, uint32_t j) {
 // After a helper that may unwind: save locals and leave (SPILL segment).
 void Emitter::UnwindCheck(uint32_t k) {
   Call(kHState); I32(1); Op(oI32Eq);
-  If();
+  IfUnlikely();
   I32(int32_t(k)); Set(kLocResume);
   I32(int32_t(spill_)); Set(kLocPc);
   BrTo(DepthToLoop(k));
@@ -479,7 +509,7 @@ void Emitter::UnwindCheck(uint32_t k) {
 
 void Emitter::FaultCheck() {
   I32(int32_t(fault_)); Mem(oI32Load, 2, 0);
-  If();
+  IfUnlikely();
   I32(int32_t(kJitStatusFailed)); Op(oReturn);
   End();
 }
@@ -632,6 +662,176 @@ bool IsControlFlow(uint32_t op) {
   }
 }
 
+// Whether an f64 value is certainly a single: every PPC single-precision
+// result is one, rounded and widened again.
+bool IsWidenedSingle(const Value* v) {
+  if (v->IsConstant()) return double(float(v->constant.f64)) == v->constant.f64;
+  const Instr* def = v->def;
+  return def && def->opcode && def->opcode->num == hir::OPCODE_CONVERT && def->src1.value &&
+         def->src1.value->type == hir::FLOAT32_TYPE;
+}
+
+// fmadd / fmsub and their single forms (MUL_ADD_F64), fused. The product of
+// two singles is exact in a double (24 + 24 bits), so the sum rounds once,
+// as a fused operation does; only true doubles need the host's fma.
+bool Emitter::EmitMulAdd(Instr* instr) {
+  using namespace xe::cpu::hir;
+  const Value *a = instr->src1.value, *b = instr->src2.value, *c = instr->src3.value;
+  if (!instr->dest || instr->dest->type != FLOAT64_TYPE || !a || a->type != FLOAT64_TYPE || !b ||
+      b->type != FLOAT64_TYPE || !c || c->type != FLOAT64_TYPE) {
+    return Reject(instr);
+  }
+  const bool sub = instr->opcode->num == OPCODE_MUL_SUB;
+  auto unfused = [&] { Push(a); Push(b); Op(oF64Mul); Push(c); Op(sub ? oF64Sub : oF64Add); };
+  uint32_t checks = 0;
+  for (const Value* v : {a, b == a ? nullptr : b}) {
+    if (!v || IsWidenedSingle(v)) continue;
+    Push(v); Op(oF32DemoteF64); Op(oF64PromoteF32); Push(v); Op(oF64Eq);
+    if (checks++) Op(oI32And);
+  }
+  if (checks) {
+    Hint(true);
+    If(kF64);
+    unfused();
+    Else();
+    Push(a); Push(b); Push(c);
+    if (sub) Op(oF64Neg);
+    Call(kHFma);
+    End();
+  } else {
+    unfused();
+  }
+  return SetDest(instr);
+}
+
+// DOT_PRODUCT_3 / 4 (vector_semantics::DotProduct): the products summed in
+// lane order from +0; an infinite sum of finite inputs is a NaN.
+bool Emitter::EmitDotProduct(Instr* instr) {
+  using namespace xe::cpu::hir;
+  const Value *d = instr->dest, *a = instr->src1.value, *b = instr->src2.value;
+  if (!d || d->type != FLOAT32_TYPE || !a || a->type != VEC128_TYPE || !b || b->type != VEC128_TYPE) {
+    return Reject(instr);
+  }
+  const uint8_t lanes = instr->opcode->num == OPCODE_DOT_PRODUCT_3 ? 3 : 4;
+  Push(a); Push(b); Simd(0xE6); Set(kLocTmpV);
+  F32(0.0f);
+  for (uint8_t i = 0; i < lanes; ++i) { Get(kLocTmpV); Simd(0x1F); code_.u8(i); Op(oF32Add); }
+  if (!SetDest(instr)) return false;
+  Get(LocalOf(d)); Op(oI32ReinterpretF32); I32(0x7FFFFFFF); Op(oI32And); I32(0x7F800000); Op(oI32Eq);
+  IfUnlikely();
+  const xe::vec128_t inf = xe::vec128i(0x7F800000u);
+  Push(a); Simd(0xE0); V128Const(inf); Simd(0x43);
+  Push(b); Simd(0xE0); V128Const(inf); Simd(0x43);
+  Simd(0x4E); Simd(0xA4); I32((1 << lanes) - 1); Op(oI32And); I32((1 << lanes) - 1); Op(oI32Eq);
+  If();
+  I32(0x7FC00000); Op(oF32ReinterpretI32); Set(LocalOf(d));
+  End();
+  End();
+  return true;
+}
+
+// UNPACK (vector_semantics::Unpack, vupkd3d128 / vupkh* / vupkl*).
+bool Emitter::EmitUnpack(Instr* instr) {
+  using namespace xe::cpu::hir;
+  namespace vs = vector_semantics;
+  const Value *d = instr->dest, *a = instr->src1.value;
+  if (!d || d->type != VEC128_TYPE || !a || a->type != VEC128_TYPE) return Reject(instr);
+  const uint32_t flags = instr->flags, mode = flags & PACK_TYPE_MODE;
+  // Bytes of `a` picked by `control`, zero where it is 0xFF.
+  auto pick = [&](const xe::vec128_t& control) { Push(a); V128Const(control); Simd(0x0E); };
+  switch (mode) {
+    case PACK_TYPE_D3DCOLOR:
+      pick(vs::kXMMUnpackD3DCOLOR()); V128Const(vs::kXMMOne()); Simd(0x50);
+      return SetDest(instr);
+    case PACK_TYPE_SHORT_2: case PACK_TYPE_SHORT_4: {
+      // Signed halves added to the bits of 3.0 (or 0, 1); -32768 is a NaN.
+      const bool two = mode == PACK_TYPE_SHORT_2;
+      pick(two ? vs::kXMMUnpackSHORT_2() : vs::kXMMUnpackSHORT_4());
+      I32(16); Simd(0xAB); I32(16); Simd(0xAC);
+      V128Const(two ? vs::kXMM3301() : vs::kXMM3333()); Simd(0xAE); Set(kLocTmpV);
+      V128Const(vs::kXMMQNaN()); Get(kLocTmpV);
+      Get(kLocTmpV); V128Const(vs::kXMMUnpackSHORT_Overflow()); Simd(0x41);
+      Simd(0x52);
+      return SetDest(instr);
+    }
+    case PACK_TYPE_FLOAT16_2: case PACK_TYPE_FLOAT16_4: {
+      // Exponent and mantissa moved up and rescaled by 2^112 (denormals come
+      // out normal), an all-ones exponent kept all ones.
+      const bool two = mode == PACK_TYPE_FLOAT16_2;
+      pick(two ? xe::vec128i(0xFFFF0F0Eu, 0xFFFF0D0Cu, 0xFFFFFFFFu, 0xFFFFFFFFu)
+               : xe::vec128i(0xFFFF0B0Au, 0xFFFF0908u, 0xFFFF0F0Eu, 0xFFFF0D0Cu));
+      Set(kLocTmpV);
+      Get(kLocTmpV); V128Const(xe::vec128i(0x7FFFu)); Simd(0x4E); I32(13); Simd(0xAB);
+      V128Const(xe::vec128i(0x77800000u)); Simd(0xE6);  // * 2^112
+      Get(kLocTmpV); V128Const(xe::vec128i(0x7C00u)); Simd(0x4E); V128Const(xe::vec128i(0x7C00u)); Simd(0x37);
+      V128Const(xe::vec128i(0x7F800000u)); Simd(0x4E); Simd(0x50);
+      Get(kLocTmpV); V128Const(xe::vec128i(0x8000u)); Simd(0x4E); I32(16); Simd(0xAB); Simd(0x50);
+      if (two) { V128Const(vs::kXMM0001()); Simd(0x50); }  // z = 0, w = 1
+      return SetDest(instr);
+    }
+    case PACK_TYPE_8_IN_16: case PACK_TYPE_16_IN_32: {
+      if (IsPackOutSaturate(flags) || IsPackInUnsigned(flags) || IsPackOutUnsigned(flags)) {
+        return Reject(instr);
+      }
+      const bool lo = IsPackToLo(flags);
+      Push(a);
+      if (mode == PACK_TYPE_8_IN_16) {
+        V128Const(vs::kXMMByteOrderMask()); Simd(0x0E);
+        Simd(lo ? 0x88 : 0x87);
+        return SetDest(instr);
+      }
+      Simd(lo ? 0xA8 : 0xA7); Set(kLocTmpV);
+      static const uint8_t kSwapPairs[16] = {4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11};
+      Get(kLocTmpV); Get(kLocTmpV); Shuffle(kSwapPairs);
+      return SetDest(instr);
+    }
+    default:
+      return Reject(instr);
+  }
+}
+
+// PACK (vector_semantics::Pack, vpkd3d128 / vpk*). The half-float and
+// packed-integer vertex formats stay with the executor.
+bool Emitter::EmitPack(Instr* instr) {
+  using namespace xe::cpu::hir;
+  namespace vs = vector_semantics;
+  const Value *d = instr->dest, *a = instr->src1.value, *b = instr->src2.value;
+  if (!d || d->type != VEC128_TYPE || !a || a->type != VEC128_TYPE) return Reject(instr);
+  const uint32_t flags = instr->flags, mode = flags & PACK_TYPE_MODE;
+  switch (mode) {
+    case PACK_TYPE_D3DCOLOR: case PACK_TYPE_SHORT_2: case PACK_TYPE_SHORT_4: {
+      // Clamped (maxps, then minps: a NaN becomes the minimum), then the low
+      // bytes picked out.
+      const bool color = mode == PACK_TYPE_D3DCOLOR;
+      V128Const(color ? vs::kXMM3333() : vs::kXMMPackSHORT_Min()); Push(a); Simd(0xEB); Set(kLocTmpV);
+      V128Const(color ? vs::kXMMPackD3DCOLORSat() : vs::kXMMPackSHORT_Max()); Get(kLocTmpV); Simd(0xEA);
+      V128Const(color ? vs::kXMMPackD3DCOLOR() : mode == PACK_TYPE_SHORT_2 ? vs::kXMMPackSHORT_2() : vs::kXMMPackSHORT_4());
+      Simd(0x0E);
+      return SetDest(instr);
+    }
+    case PACK_TYPE_8_IN_16: case PACK_TYPE_16_IN_32: {
+      if (!b || b->type != VEC128_TYPE) return Reject(instr);
+      const bool in_unsigned = IsPackInUnsigned(flags), out_unsigned = IsPackOutUnsigned(flags);
+      const bool saturate = IsPackOutSaturate(flags), bytes = mode == PACK_TYPE_8_IN_16;
+      if (in_unsigned ? !out_unsigned : !saturate) return Reject(instr);
+      for (const Value* v : {a, b}) {
+        Push(v);
+        if (!in_unsigned) continue;
+        // Into the range the signed-input narrowing keeps: clamped or cut.
+        V128Const(bytes ? xe::vec128i(0x00FF00FFu) : xe::vec128i(0x0000FFFFu));
+        Simd(!saturate ? 0x4E : bytes ? 0x97 : 0xB7);
+      }
+      Simd(bytes ? (out_unsigned ? 0x66 : 0x65) : (out_unsigned ? 0x86 : 0x85));
+      static const uint8_t kSwapHalves[16] = {2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13};
+      if (bytes) V128Const(vs::kXMMByteOrderMask()); else V128Const(kSwapHalves);
+      Simd(0x0E);
+      return SetDest(instr);
+    }
+    default:
+      return Reject(instr);
+  }
+}
+
 // Native wasm SIMD lowering of the hot VMX HIR, matching the executor's
 // vector semantics (hir_vector_semantics.h and the VMX overlay). vec128_t
 // lanes map 1:1 onto wasm lanes (both little-endian element order).
@@ -655,7 +855,7 @@ bool Emitter::EmitVector(Instr* instr, uint32_t source) {
       Set(kLocAddr);
       code_.u8(oBlock); code_.u8(kV128); ++extra_;
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;
-      PageWalk(16, false, false);
+      PageWalk(16, false);
       Get(kLocHost); V128Load(0);
       BrTo(1);
       code_.u8(oEnd); --extra_;
@@ -679,7 +879,7 @@ bool Emitter::EmitVector(Instr* instr, uint32_t source) {
       Set(kLocAddr);
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;
-      PageWalk(16, true, false);
+      PageWalk(16, true);
       Get(kLocHost); Get(kLocTmpV); V128Store(0);
       BrTo(1);
       code_.u8(oEnd); --extra_;
@@ -738,6 +938,72 @@ bool Emitter::EmitVector(Instr* instr, uint32_t source) {
       Push(a);
       Simd((instr->flags & ARITHMETIC_UNSIGNED) ? 0xF9 : 0xF8);
       return SetDest(instr);
+    case OPCODE_VECTOR_CONVERT_I2F:
+      if (!is_vec(d) || !is_vec(a)) return Reject(instr);
+      Push(a); Simd((instr->flags & ARITHMETIC_UNSIGNED) ? 0xFB : 0xFA);
+      return SetDest(instr);
+    case OPCODE_ADD: case OPCODE_SUB: case OPCODE_MUL: case OPCODE_DIV:
+      if (!is_vec(d) || !is_vec(a) || !is_vec(b)) return Reject(instr);
+      Push(a); Push(b);
+      Simd(op == OPCODE_ADD ? 0xE4 : op == OPCODE_SUB ? 0xE5 : op == OPCODE_MUL ? 0xE6 : 0xE7);
+      return SetDest(instr);
+    case OPCODE_MIN: case OPCODE_MAX:
+      // minps / maxps give the second operand for NaNs and equal values;
+      // pmin(b, a) = a < b ? a : b.
+      if (!is_vec(d) || !is_vec(a) || !is_vec(b)) return Reject(instr);
+      Push(b); Push(a); Simd(op == OPCODE_MIN ? 0xEA : 0xEB);
+      return SetDest(instr);
+    case OPCODE_MUL_ADD: case OPCODE_MUL_SUB:  // unfused, as the executor
+      if (!is_vec(d) || !is_vec(a) || !is_vec(b) || !is_vec(c3)) return Reject(instr);
+      Push(a); Push(b); Simd(0xE6); Push(c3); Simd(op == OPCODE_MUL_SUB ? 0xE5 : 0xE4);
+      return SetDest(instr);
+    case OPCODE_DOT_PRODUCT_3: case OPCODE_DOT_PRODUCT_4:
+      return EmitDotProduct(instr);
+    case OPCODE_UNPACK:
+      return EmitUnpack(instr);
+    case OPCODE_PACK:
+      return EmitPack(instr);
+    case OPCODE_NEG:
+      if (!is_vec(d) || !is_vec(a)) return Reject(instr);
+      Push(a); Simd(0xE1);
+      return SetDest(instr);
+    case OPCODE_SQRT: case OPCODE_RSQRT: case OPCODE_RECIP:
+      if (!is_vec(d) || !is_vec(a)) return Reject(instr);
+      if (op != OPCODE_SQRT) V128Const(vector_semantics::kXMMOne());
+      Push(a);
+      if (op != OPCODE_RECIP) Simd(0xE3);
+      if (op != OPCODE_SQRT) Simd(0xE7);
+      return SetDest(instr);
+    case OPCODE_ROUND:
+      if (!is_vec(d) || !is_vec(a)) return Reject(instr);
+      Push(a);
+      switch (instr->flags) {
+        case ROUND_TO_ZERO: Simd(0x69); break;
+        case ROUND_TO_NEAREST: Simd(0x6A); break;
+        case ROUND_TO_MINUS_INFINITY: Simd(0x68); break;
+        case ROUND_TO_POSITIVE_INFINITY: Simd(0x67); break;
+        default: return Reject(instr);
+      }
+      return SetDest(instr);
+    case OPCODE_IS_TRUE: case OPCODE_IS_FALSE:
+      if (!is_vec(a) || !d || !IsInt(d->type)) return Reject(instr);
+      Push(a); Simd(0x53);
+      if (op == OPCODE_IS_FALSE) Op(oI32Eqz);
+      if (ClassOf(d->type) == Cls::kI64) Op(oI64ExtendI32U);
+      return SetDest(instr);
+    case OPCODE_INSERT: {
+      if (!is_vec(d) || !is_vec(a) || !b || !b->IsConstant() || !IsInt(b->type) || !c3) return Reject(instr);
+      const uint32_t index = b->constant.u8;
+      Push(a);
+      switch (c3->type) {
+        case INT8_TYPE: Push(c3); Simd(0x17); code_.u8(uint8_t((index ^ 3) & 0xF)); break;
+        case INT16_TYPE: Push(c3); Simd(0x1A); code_.u8(uint8_t((index ^ 1) & 7)); break;
+        case INT32_TYPE: Push(c3); Simd(0x1C); code_.u8(uint8_t(index & 3)); break;
+        case FLOAT32_TYPE: Push(c3); Simd(0x20); code_.u8(uint8_t(index & 3)); break;
+        default: return Reject(instr);
+      }
+      return SetDest(instr);
+    }
     case OPCODE_VECTOR_ADD: case OPCODE_VECTOR_SUB: {
       if (!is_vec(d) || !is_vec(a) || !is_vec(b)) return Reject(instr);
       const auto part = TypeName(instr->flags & 0xFF);
@@ -960,7 +1226,7 @@ bool Emitter::EmitGeneric(Instr* instr, uint32_t source) {
   I32(int32_t(source));
   Call(kHExec);
   Op(oI32Eqz);
-  If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+  IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
   if (instr->dest) {
     I32(int32_t(scratch_));
     LoadClass(ClassOf(instr->dest->type), 48);
@@ -976,6 +1242,7 @@ bool Emitter::EmitInstr(Instr* instr, uint32_t k, uint32_t source) {
   if (EmitNative(instr, k, source)) return true;
   if (reject_opcode_ == 0xFD || IsControlFlow(instr->opcode->num)) return false;
   code_.b.resize(mark);
+  while (!hints_.empty() && hints_.back().first >= mark) hints_.pop_back();
   extra_ = extra;
   reject_opcode_ = 0;
   return EmitGeneric(instr, source);
@@ -1029,6 +1296,13 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
     case OPCODE_DEBUG_BREAK_TRUE: case OPCODE_TRAP: case OPCODE_TRAP_TRUE:
       return true;  // Xenia logs/ignores these (executor prints the trap).
     case OPCODE_CACHE_CONTROL:
+      if (instr->flags == kSpinHintCacheControl) {
+        // Poll at the next guest call or backward branch.
+        I32(int32_t(GuestSpinHintFlagAddress())); I32(1); Mem(oI32Store, 2, 0);
+        I32(int32_t(GuestInterruptPollAddress())); I32(63); Mem(oI32Store, 2, 0);
+        I32(1); Set(kLocBudget);
+        return true;
+      }
       switch (static_cast<CacheControlType>(instr->flags)) {
         case CACHE_CONTROL_TYPE_DATA_TOUCH:
         case CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE:
@@ -1094,12 +1368,30 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         Op(oI32Add);
       }
       Set(kLocAddr);
+      if ((d->type == FLOAT32_TYPE || d->type == FLOAT64_TYPE) && (instr->flags & LOAD_STORE_BYTE_SWAP)) {
+        // Swapped in a vector register: the value is needed in one anyway.
+        const bool f64 = d->type == FLOAT64_TYPE;
+        code_.u8(oBlock); code_.u8(kV128); ++extra_;  // done
+        code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
+        PageWalk(f64 ? 8 : 4, false);
+        Get(kLocHost); Simd(f64 ? 0x5D : 0x5C); code_.u32(0); code_.u32(0);  // v128.load64_zero / load32_zero
+        BrTo(1);
+        code_.u8(oEnd); --extra_;
+        Get(kLocAddr); I32(int32_t(source));
+        if (f64) { Call(kHLd64); Simd(0x12); } else { I32(0); Call(kHLd32); Simd(0x11); }
+        FaultCheck();
+        code_.u8(oEnd); --extra_;
+        Set(kLocTmpV); Get(kLocTmpV); Get(kLocTmpV);
+        Shuffle(f64 ? kSwap64 : kSwap32);
+        Simd(f64 ? 0x21 : 0x1F); code_.u8(0);  // lane 0
+        return SetDest(instr);
+      }
       const uint32_t size = d->type == INT8_TYPE ? 1 : d->type == INT16_TYPE ? 2
                           : (d->type == INT64_TYPE || d->type == FLOAT64_TYPE) ? 8 : 4;
       const bool wide = size == 8;
       code_.u8(oBlock); code_.u8(wide ? kI64 : kI32); ++extra_;  // done
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;                // slow
-      PageWalk(size, false, d->type == INT32_TYPE);
+      PageWalk(size, false);
       Get(kLocHost);
       switch (size) {
         case 1: Mem(oI32Load8U, 0, 0); break;
@@ -1134,6 +1426,29 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       const uint32_t size = value->type == INT8_TYPE ? 1 : value->type == INT16_TYPE ? 2
                           : (value->type == INT64_TYPE || value->type == FLOAT64_TYPE) ? 8 : 4;
       const bool wide = size == 8;
+      if ((c == Cls::kF32 || c == Cls::kF64) && (instr->flags & LOAD_STORE_BYTE_SWAP)) {
+        const bool f64 = c == Cls::kF64;
+        Push(value); Simd(f64 ? 0x14 : 0x13); Tee(kLocTmpV); Get(kLocTmpV);  // splat
+        Shuffle(f64 ? kSwap64 : kSwap32); Set(kLocTmpV);
+        if (!PushAs(a, Cls::kI32)) return Reject(instr);
+        if (op == OPCODE_STORE_OFFSET) {
+          if (!PushAs(b, Cls::kI32)) return Reject(instr);
+          Op(oI32Add);
+        }
+        Set(kLocAddr);
+        code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // done
+        code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
+        PageWalk(size, true);
+        Get(kLocHost); Get(kLocTmpV); Simd(f64 ? 0x5B : 0x5A); code_.u32(0); code_.u32(0); code_.u8(0);  // store lane 0
+        BrTo(1);
+        code_.u8(oEnd); --extra_;
+        Get(kLocAddr); Get(kLocTmpV); Simd(f64 ? 0x1D : 0x1B); code_.u8(0);  // extract lane 0
+        I32(int32_t(source));
+        if (f64) { Call(kHSt64); } else { I32(0); Call(kHSt32); }
+        FaultCheck();
+        code_.u8(oEnd); --extra_;
+        return true;
+      }
       // Raw stored bits (after the optional byte swap) in kLocVal/kLocTmp64B.
       Push(value);
       if (instr->flags & LOAD_STORE_BYTE_SWAP) ByteSwap(c, value->type);
@@ -1148,7 +1463,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       Set(kLocAddr);
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // done
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
-      PageWalk(size, true, value->type == INT32_TYPE);
+      PageWalk(size, true);
       Get(kLocHost); Get(wide ? kLocTmp64B : kLocVal);
       switch (size) {
         case 1: Mem(oI32Store8, 0, 0); break;
@@ -1288,6 +1603,18 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         return SetDest(instr);
       }
       return Reject(instr);
+    }
+    case OPCODE_MUL_ADD: case OPCODE_MUL_SUB:
+      return EmitMulAdd(instr);
+    case OPCODE_SQRT: case OPCODE_RSQRT: case OPCODE_RECIP: {
+      if (!d || !a || d->type != a->type) return Reject(instr);
+      const bool f32 = d->type == FLOAT32_TYPE;
+      if (!f32 && d->type != FLOAT64_TYPE) return Reject(instr);
+      if (op != OPCODE_SQRT) { if (f32) F32(1.0f); else F64(1.0); }
+      Push(a);
+      if (op != OPCODE_RECIP) Op(f32 ? oF32Sqrt : oF64Sqrt);
+      if (op != OPCODE_SQRT) Op(f32 ? oF32Div : oF64Div);
+      return SetDest(instr);
     }
     case OPCODE_ROUND: {
       if (!d || !a || d->type != a->type) return Reject(instr);
@@ -1608,6 +1935,18 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       if (!symbol && (!source || !JitDecodeDirectCall(source, &direct_target))) {
         return Reject(instr);
       }
+      const uint32_t called = symbol ? uint32_t(symbol->address()) : direct_target;
+      bool restores = false;
+      if (const uint32_t first = conditional ? 0u : JitSharedGprHelper(called, &restores)) {
+        if (restores == ((instr->flags & CALL_TAIL) != 0)) {
+          DiscardReturnToken();
+          I32(int32_t(first)); I32(int32_t(source));
+          Call(restores ? kHRestGprs : kHSaveGprs);
+          FaultCheck();
+          if (restores) { I32(int32_t(kJitStatusReturned)); Op(oReturn); }
+          return true;
+        }
+      }
       if (conditional) {
         if (!a || !IsInt(a->type)) return Reject(instr);
         Push(a);
@@ -1628,7 +1967,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       Set(kLocTmp);
       UnwindCheck(k);
       Get(kLocTmp); Op(oI32Eqz);
-      If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
       if (instr->flags & CALL_TAIL) { I32(int32_t(kJitStatusReturned)); Op(oReturn); }
       if (conditional) {
         Else();
@@ -1647,6 +1986,24 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         if (ClassOf(a->type) == Cls::kI64) { I64(0); Op(oI64Ne); }
         If();
       }
+      if (instr->flags & CALL_POSSIBLE_RETURN) {
+        // blr: a branch to the return address this depth expects ends the
+        // function (ExecuteIndirect). Not when re-issuing the call below: the
+        // depth is then the resumed callee's.
+        Get(kLocReplay); Op(oI32Eqz);
+        If();
+        I32(int32_t(JitExecutionDepthAddress())); Mem(oI32Load, 2, 0); I32(1); Op(oI32Sub); Tee(kLocTmpB);
+        I32(64); Op(oI32LtU);
+        If();
+        Get(kLocTmpB); Mem(oI32Load8U, 0, JitExpectedReturnValidAddress());
+        Get(kLocTmpB); I32(3); Op(oI32Shl); Mem(oI32Load, 2, JitExpectedReturnsAddress());
+        PushAs(target, Cls::kI32);
+        Op(oI32Xor); I32(~3); Op(oI32And); Op(oI32Eqz);
+        Op(oI32And);
+        If(); I32(int32_t(kJitStatusReturned)); Op(oReturn); End();
+        End();
+        End();
+      }
       PushAs(target, Cls::kI32);
       I32(int32_t(instr->flags));
       I32(int32_t(source));
@@ -1655,7 +2012,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       UnwindCheck(k);
       // 0 failed, 1 continue, 2 reached a return.
       Get(kLocTmp); Op(oI32Eqz);
-      If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
       Get(kLocTmp); I32(2); Op(oI32Eq);
       If(); I32(int32_t(kJitStatusReturned)); Op(oReturn); End();
       if (conditional) {
@@ -1673,7 +2030,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       Set(kLocTmp);
       UnwindCheck(k);
       Get(kLocTmp); Op(oI32Eqz);
-      If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
       return true;
     }
     default:
@@ -1696,6 +2053,8 @@ bool Emitter::EmitSegment(uint32_t k) {
       Mem(oI64Store, 3, 0);
       End();
     }
+    // A call re-issued by a rewind (its segment starts with it).
+    if (s.first && (s.first->opcode->num == hir::OPCODE_CALL_INDIRECT || s.first->opcode->num == hir::OPCODE_CALL_INDIRECT_TRUE)) { Get(kLocResumed); Set(kLocReplay); }
     I32(0); Set(kLocResumed);
     uint32_t source = 0;
     for (Instr* i = s.block->instr_head; i && i != s.first; i = i->next) {
@@ -1717,7 +2076,7 @@ bool Emitter::EmitSegment(uint32_t k) {
     Set(kLocTmp);
     UnwindCheck(k);
     Get(kLocTmp); Op(oI32Eqz);
-    If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+    IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
     // Resumed here after a rewind: the branch target has not run yet.
     I32(0); Set(kLocResumed);
     Get(kLocPending); Set(kLocPc);
@@ -1770,37 +2129,109 @@ bool Emitter::EmitSegment(uint32_t k) {
   return true;
 }
 
-bool Emitter::Compile(std::vector<uint8_t>* out) {
-  counter_ = JitInstructionCounterAddress();
-  fault_ = JitFaultAddress();
-  return_slot_ = JitReturnAddressSlot();
-  scratch_ = JitScratchAddress();
-  page_directory_ = SparseGuestPageDirectoryAddress();
-  return_valid_ = JitReturnValidSlot();
-  entry_slot_ = JitEntrySegmentAddress();
-  poll_source_ = JitPollSourceAddress();
-  if (!Plan()) return false;
-  AllocateTemporaries();
-  // Block-local values only: every block head is a valid entry.
+// Block heads that can be entered with nothing but the PPCContext: liveness of
+// the values and HIR locals that cross blocks. Most functions have none; one
+// with a few (Banjo-Tooie's 0x822D00C8, entered by a tail branch 60 times a
+// frame) used to be interpreted from every interior entry.
+void Emitter::FindEntries() {
   using namespace xe::cpu::hir;
-  osr_capable_ = true;
-  for (Block* block = builder_->first_block(); block && osr_capable_; block = block->next) {
-    for (Instr* i = block->instr_head; i && osr_capable_; i = i->next) {
+  std::unordered_map<const Block*, uint32_t> index;
+  std::vector<Block*> blocks;
+  for (Block* b = builder_->first_block(); b; b = b->next) {
+    index[b] = uint32_t(blocks.size());
+    blocks.push_back(b);
+  }
+  const uint32_t count = uint32_t(blocks.size());
+  std::vector<std::vector<uint32_t>> predecessors(count);
+  // Cross-block value -> blocks using it; local -> blocks reading it before
+  // any store of their own, and blocks storing it.
+  std::unordered_map<const Value*, std::vector<uint32_t>> uses, stores;
+  for (uint32_t b = 0; b < count; ++b) {
+    if (b + 1 < count) predecessors[b + 1].push_back(b);
+    for (Instr* i = blocks[b]->instr_head; i; i = i->next) {
+      const uint32_t op = i->opcode->num;
+      const Label* label = op == OPCODE_BRANCH ? i->src1.label
+                           : op == OPCODE_BRANCH_TRUE || op == OPCODE_BRANCH_FALSE ? i->src2.label
+                                                                                   : nullptr;
+      if (label && label->block) predecessors[index[label->block]].push_back(b);
       const auto sig = i->opcode->signature;
       const Value* operands[3] = {
           GET_OPCODE_SIG_TYPE_SRC1(sig) == OPCODE_SIG_TYPE_V ? i->src1.value : nullptr,
           GET_OPCODE_SIG_TYPE_SRC2(sig) == OPCODE_SIG_TYPE_V ? i->src2.value : nullptr,
           GET_OPCODE_SIG_TYPE_SRC3(sig) == OPCODE_SIG_TYPE_V ? i->src3.value : nullptr};
-      for (const Value* v : operands) {
-        if (v && !v->IsConstant() && (!v->def || v->def->block != block)) osr_capable_ = false;
+      const auto stored_here = [&](const Value* slot) {
+        const auto it = stores.find(slot);
+        return it != stores.end() && it->second.back() == b;
+      };
+      for (int n = 0; n < 3; ++n) {
+        const Value* v = operands[n];
+        if (!v || v->IsConstant()) continue;
+        if (op == OPCODE_STORE_LOCAL && n == 0) continue;
+        if (!v->def) {
+          if (!stored_here(v)) uses[v].push_back(b);
+        } else if (v->def->block != blocks[b]) {
+          uses[v].push_back(b);
+        }
+      }
+      if (op == OPCODE_STORE_LOCAL && !stored_here(i->src1.value)) stores[i->src1.value].push_back(b);
+    }
+  }
+  std::vector<bool> live_in(count, false);
+  for (const auto& [value, readers] : uses) {
+    std::vector<bool> defines(count, false), seen(count, false);
+    if (value->def) {
+      const auto it = index.find(value->def->block);
+      if (it != index.end()) defines[it->second] = true;
+    }
+    if (const auto it = stores.find(value); it != stores.end()) {
+      for (const uint32_t b : it->second) defines[b] = true;
+    }
+    std::vector<uint32_t> work(readers);
+    while (!work.empty()) {
+      const uint32_t b = work.back();
+      work.pop_back();
+      if (seen[b]) continue;
+      seen[b] = live_in[b] = true;
+      for (const uint32_t p : predecessors[b]) {
+        if (!defines[p]) work.push_back(p);
       }
     }
   }
+  entries_.assign(real_, false);
+  for (uint32_t b = 0; b < count; ++b) {
+    const uint32_t segment = block_segment_[blocks[b]];
+    entries_[segment] = !live_in[b];
+    if (live_in[b] || !segment) continue;
+    for (Instr* i = blocks[b]->instr_head; i; i = i->next) {
+      if (i->opcode->num == OPCODE_SOURCE_OFFSET) {
+        interior_.emplace_back(uint32_t(i->src1.offset), segment);
+        break;
+      }
+      if (i->opcode->num != OPCODE_COMMENT && i->opcode->num != OPCODE_NOP) break;
+    }
+  }
+  std::sort(interior_.begin(), interior_.end());
+}
+
+bool Emitter::Compile(std::vector<uint8_t>* out) {
+  counter_ = JitInstructionCounterAddress();
+  fault_ = JitFaultAddress();
+  return_slot_ = JitReturnAddressSlot();
+  scratch_ = JitScratchAddress();
+  load_bias_ = SparseGuestLoadBiasAddress();
+  store_bias_ = SparseGuestStoreBiasAddress();
+  return_valid_ = JitReturnValidSlot();
+  entry_slot_ = JitEntrySegmentAddress();
+  poll_source_ = JitPollSourceAddress();
+  if (!Plan()) return false;
+  AllocateTemporaries();
+  FindEntries();
 
   // Function body (after the local declarations, which depend on it).
   // Entry: rewinding -> RESTORE, else the requested entry segment (0 unless
   // the interpreter is handing over mid-run), which is then cleared.
   Call(kHState); I32(2); Op(oI32Eq);
+  Hint(false);
   If(kI32); I32(int32_t(restore_)); Else(); I32(int32_t(entry_slot_)); Mem(oI32Load, 2, 0); End();
   Set(kLocPc);
   I32(int32_t(entry_slot_)); I32(0); Mem(oI32Store, 2, 0);
@@ -1871,12 +2302,33 @@ bool Emitter::Compile(std::vector<uint8_t>* out) {
   for (uint8_t t : local_types_) add_local(t);
   body.u32(uint32_t(runs.size()));
   for (const auto& r : runs) { body.u32(r.first); body.u8(r.second); }
+  if (!hints_.empty()) {
+    Bytes section;
+    section.str("metadata.code.branch_hint");
+    section.u32(1);
+    section.u32(kHelperCount);  // the function
+    section.u32(uint32_t(hints_.size()));
+    for (const auto& [at, likely] : hints_) {  // offsets count from the locals
+      section.u32(uint32_t(body.b.size()) + at);
+      section.u32(1);
+      section.u8(likely);
+    }
+    module.section(0, section);
+  }
   body.append(code_);
   Bytes code_section;
   code_section.u32(1);
   code_section.u32(uint32_t(body.b.size()));
   code_section.append(body);
   module.section(10, code_section);
+  // The name profilers show for it: its guest address.
+  char name[16];
+  std::snprintf(name, sizeof(name), "sub_%08X", SourceStart(builder_));
+  Bytes names, function_names;
+  names.str("name");
+  function_names.u32(1); function_names.u32(kHelperCount); function_names.str(name);
+  names.u8(1); names.u32(uint32_t(function_names.b.size())); names.append(function_names);
+  module.section(0, names);
   *out = std::move(module.b);
   return true;
 }
@@ -1908,15 +2360,6 @@ bool g_log_dump = false;  // also the HIR and the wasm module
 // Functions with direct tail calls stay interpreted (r360_jit_set_reject_tail;
 // isolating a tail-call miscompile).
 bool g_reject_tail_calls = false;
-
-uint32_t SourceStart(HIRBuilder* builder) {
-  for (Block* b = builder->first_block(); b; b = b->next) {
-    for (Instr* i = b->instr_head; i; i = i->next) {
-      if (i->opcode && i->opcode->num == xe::cpu::hir::OPCODE_SOURCE_OFFSET) return uint32_t(i->src1.offset);
-    }
-  }
-  return 0;
-}
 
 uint32_t RequestCompile(HIRBuilder* builder, JitSlot* slot) {
   const uint32_t seq = g_compile_seq++;
@@ -1959,7 +2402,8 @@ uint32_t RequestCompile(HIRBuilder* builder, JitSlot* slot) {
   }
   const uint32_t request = g_next_request++;
   slot->builder_free = !emitter.uses_exec();
-  slot->osr_capable = emitter.osr_capable();
+  slot->entries = std::move(emitter.entries());
+  slot->interior = std::move(emitter.interior());
   slot->state = 1;
   slot->request = request;
   g_pending[request] = slot;
@@ -1981,6 +2425,10 @@ uint32_t RequestCompile(HIRBuilder* builder, JitSlot* slot) {
 void JitSetCandidate(HIRBuilder* builder, JitSlot* slot) {
   g_candidate_builder = builder;
   g_candidate_slot = slot;
+}
+
+const JitSlot* JitCandidateSlot(HIRBuilder* builder) {
+  return g_candidate_builder == builder ? g_candidate_slot : nullptr;
 }
 
 uint32_t JitTakeFunction(HIRBuilder* builder) {
@@ -2039,14 +2487,20 @@ JitSlot* JitTakeOsrSlot(HIRBuilder* builder) {
 
 // Bit 0: long runs, bit 1: interior entries.
 uint32_t g_osr_enabled = 3;
-uint32_t JitOsrFunction(HIRBuilder* builder, JitSlot* slot, bool hot) {
+uint32_t JitInteriorSegment(const JitSlot& slot, uint32_t address) {
+  if (!slot.function || !g_mode || !(g_osr_enabled & 2u)) return 0;
+  const auto it = std::lower_bound(slot.interior.begin(), slot.interior.end(),
+                                   std::make_pair(address, 0u));
+  return it != slot.interior.end() && it->first == address ? it->second : 0u;
+}
+uint32_t JitOsrFunction(HIRBuilder* builder, JitSlot* slot, bool hot, uint32_t segment) {
   if (!slot || !g_mode || !g_compiler || !(g_osr_enabled & (hot ? 1u : 2u))) return 0;
   if (!slot->function) {
     if (slot->state) return 0;  // pending or not compilable
     if (!hot && ++slot->runs < g_hot_threshold) return 0;
     if (!RequestCompile(builder, slot)) return 0;
   }
-  return slot->osr_capable ? slot->function : 0;
+  return segment < slot->entries.size() && slot->entries[segment] ? slot->function : 0;
 }
 
 uint32_t JitSegmentOfBlock(HIRBuilder* builder, const Block* target) {

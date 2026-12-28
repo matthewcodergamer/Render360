@@ -303,7 +303,7 @@ k('XMASetInputBuffer1',xctx,0x51003000,6);k('XMASetInputBuffer0Valid',xctx);k('X
 expect(k('XMAIsInputBuffer0Valid',xctx)===1&&k('XMAIsOutputBufferValid',xctx)===1&&r32(xctx+24)===0x51003000&&(r32(xctx+4)&0xFFF)===6,'XMA buffer set/valid mismatch');
 k('XMASetOutputBufferReadOffset',xctx,7);expect(k('XMAGetOutputBufferReadOffset',xctx)===7,'XMA output read offset mismatch');
 expect(k('XMAEnableContext',xctx)===0&&k('XMADisableContext',xctx,0)===0,'XMA enable/disable failed');
-k('XMABlockWhileInUse',xctx);expect(status()===5&&(need('r360_kernel_wait_reason')()>>>0)===5,'XMABlockWhileInUse with valid buffers should be a named decoder wait');
+expect(ok(k('XMABlockWhileInUse',xctx),'XMABlockWhileInUse')===0,'a context is never in use after its kick');
 console.log('KERNEL_XMA_CONTEXT_XENIA=PASS');
 
 // --- Notification listeners (Xenia XNotifyListener startup queue) -------------------

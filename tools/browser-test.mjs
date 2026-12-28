@@ -14,14 +14,14 @@ import {execSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 
 const ROOT=path.resolve(path.dirname(new URL(import.meta.url).pathname),'..');
-const TYPES={'.mjs':'text/javascript','.js':'text/javascript','.html':'text/html','.wasm':'application/wasm','.json':'application/json'};
+const TYPES={'.mjs':'text/javascript','.js':'text/javascript','.html':'text/html','.wasm':'application/wasm','.json':'application/json','.css':'text/css','.svg':'image/svg+xml'};
 
-function loadPlaywright(){
+export function loadPlaywright(){
   const globalRoot=execSync('npm root -g').toString().trim();
   return createRequire(path.join(globalRoot,'noop.js'))(path.join(globalRoot,'playwright'));
 }
 
-function serve(dataRoot){
+export function serve(dataRoot){
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');
     if(url.pathname==='/__test__.html'){

@@ -47,9 +47,23 @@ void GuestFiberDiagnostic(char* out, size_t size);
 // guest call boundaries.
 void GuestFiberHostYieldIfDue();
 
+// CACHE_CONTROL type that carries a db16cyc spin hint (`or r31,r31,r31`) from
+// the PPC emitter (prepare-xenia-ppc-spin-hint-overlay.py) to the executors:
+// the guest thread is only waiting. Its next poll gives the CPU to another
+// guest thread, or idles until something is due.
+constexpr uint32_t kSpinHintCacheControl = 0xDB16u;
+void GuestSpinHint();
+// Flag GuestSpinHint sets, and the call counter that makes the next guest
+// call poll: generated code stores to both.
+uint32_t GuestSpinHintFlagAddress();
+uint32_t GuestInterruptPollAddress();
+
 // Timed blocking (KeDelayExecutionThread, bounded waits): see guest_fibers.cpp.
 bool GuestFiberSleepUntil(uint64_t deadline_ns);
 bool GuestFiberIdle(uint64_t deadline_ns);
+// How long a Sleep(0) should last: 0 (just yield) at first, then up to 1 ms
+// for a thread that keeps doing little else.
+uint64_t GuestFiberYieldBackoffNs();
 
 // Waits for the host to read file bytes it cannot supply synchronously
 // (r360_vfs_host_io_* name them). True once they are available: retry the

@@ -22,6 +22,7 @@
 #include "xenia/cpu/hir/value.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/memory.h"
+#include "guest_fibers.h"
 #include "hir_vector_semantics.h"
 #include "sparse_guest_memory.h"
 #include "title_gpu_runtime.h"
@@ -1673,6 +1674,10 @@ HIRCorrectnessResult ExecuteBuilder(xe::cpu::hir::HIRBuilder* builder,
           // guest state to mutate. Treat the four Xenia-defined cache-control
           // kinds as semantic no-ops instead of converting a cache hint into a
           // false guest-memory dependency. Unknown flags remain fail-closed.
+          if (instr->flags == kSpinHintCacheControl) {
+            GuestSpinHint();
+            break;
+          }
           switch (static_cast<xe::cpu::hir::CacheControlType>(instr->flags)) {
             case xe::cpu::hir::CACHE_CONTROL_TYPE_DATA_TOUCH:
             case xe::cpu::hir::CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE:
@@ -2107,14 +2112,16 @@ uint64_t HIRTotalInstructions() { return g_total_instructions; }
 // so headless runs replay identically (timers, vblank, mftb, system time).
 uint64_t g_clock_ps_per_instruction = 0;
 uint64_t g_clock_idle_ns = 0;  // deterministic clock: time all fibers idled
+uint64_t g_clock_skipped_ns = 0;  // host time the title never saw (paused)
 uint64_t GuestClockNanoseconds() {
   if (g_clock_ps_per_instruction) {
     return g_total_instructions * g_clock_ps_per_instruction / 1000ull + g_clock_idle_ns;
   }
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+  return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec) - g_clock_skipped_ns;
 }
+bool GuestClockIsDeterministic() { return g_clock_ps_per_instruction != 0; }
 // The guest CPU idles until `deadline_ns`: the deterministic clock skips
 // ahead; the host clock is waited out.
 bool GuestClockIdleUntil(uint64_t deadline_ns) {
@@ -2265,6 +2272,11 @@ uint32_t r360_debug_watch(uint32_t address) {
   return address;
 }
 extern "C" uint32_t r360_hir_last_source() { return render360::xenia_web::g_current_source_address; }
+// The page paused the title for `us` microseconds: its clocks stand still.
+extern "C" __attribute__((used, export_name("r360_guest_clock_skip_us")))
+void r360_guest_clock_skip_us(uint32_t us) {
+  render360::xenia_web::g_clock_skipped_ns += uint64_t(us) * 1000ull;
+}
 extern "C" uint64_t r360_guest_clock_ns() {
   return render360::xenia_web::GuestClockNanoseconds();
 }

@@ -52,6 +52,7 @@ for(const op of ['vmaddfp','vnmsubfp'])float(`${op} v3, v4, v6, v5`);
 for(const op of ['vmaxfp','vminfp','vcmpeqfp','vcmpgefp','vcmpgtfp'])float(`${op} v3, v4, v5`);
 for(const op of ['vrefp','vrsqrtefp','vrfin','vrfiz','vrfip','vrfim'])float(`${op} v3, v4`);
 for(const op of ['vcfsx','vcfux'])for(const scale of [0,8])float(`${op} v3, v4, ${scale}`);
+for(const op of ['vpkshus','vpkshss','vpkuhum','vpkuhus','vpkswus','vpkswss','vpkuwum','vpkuwus'])float(`${op} v3, v4, v5`);
 for(const op of ['vupkhsb','vupklsb','vupkhsh','vupklsh'])float(`${op} v3, v4`);
 float('vcmpeqfp. v3, v4, v4\n  mfcr 3',{name:'vcmpeqfp.'});
 // Xbox 360 instructions the assembler does not know: VD 3, VA 4, VB 5.
@@ -61,6 +62,7 @@ float(vmx128(0x14000190),{name:'vmsum3fp128'});
 float(vmx128(0x140001d0),{name:'vmsum4fp128'});
 for(const [type,name] of [[0,'d3dcolor'],[1,'short2'],[3,'float16_2'],[4,'short4'],[5,'float16_4']]){
   float(vmx128(0x180007f0,type<<2),{name:`vupkd3d128 ${name}`});
+  float(vmx128(0x18000610,type<<2),{name:`vpkd3d128 ${name}`,native:!name.startsWith('float')});
 }
 
 const work=fs.mkdtempSync(path.join(os.tmpdir(),'r360-jit-diff-'));

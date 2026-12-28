@@ -4,6 +4,9 @@
 #include <utility>
 #include <vector>
 
+namespace xe::cpu {
+class Module;
+}
 namespace xe::cpu::hir {
 class Block;
 class HIRBuilder;
@@ -90,6 +93,13 @@ uint32_t JitCallTarget(uint32_t address);
 bool RunPendingGuestTails();
 extern uint32_t g_tail_frames_active;
 extern bool g_pending_tail_valid;
+extern uint32_t g_pending_tail_address, g_pending_tail_flags;
+extern xe::cpu::Module* g_pending_tail_module;
+// Compiled function and its dispatcher segment for a tail call to `address`
+// (often inside the function that owns it), else 0.
+uint32_t JitTailTarget(uint32_t address, uint32_t* segment);
+// A tail call that needs the general path.
+bool RunGuestTail(uint32_t address, xe::cpu::Module* module, uint32_t flags);
 // The first register `address` saves or restores when it is one of the
 // compiler's shared __savegprlr_N / __restgprlr_N entries, else 0.
 uint32_t JitSharedGprHelper(uint32_t address, bool* restores);

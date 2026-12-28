@@ -462,6 +462,9 @@ void* NativePrimaryThreadMain(void* raw) {
 // wasm stack back to the JS driver, which then starts or rewinds the target.
 void SwitchTo(uint32_t target, FiberState leaving_state, uint32_t kind) {
 #if defined(__wasm__)
+  // A second switch while the first still unwinds would corrupt both: a
+  // caller that cannot unwind carried on after the first.
+  if (g_switch_pending) __builtin_trap();
   Fiber& current = g_fibers[g_current];
   current.leave_kind = kind;
   if (kind < 5) ++current.leave_counts[kind];
@@ -623,10 +626,12 @@ bool GuestFiberSleepUntil(uint64_t deadline_ns) {
 #endif
 }
 
-// Leaves to the browser driver for `ns` of host time when the run is sliced
-// and the guest clock is the host's: true when unwinding (the caller,
-// GuestFiberIdle or GuestFiberHostYieldIfDue, is where it resumes). False for
-// waits not worth two stack switches.
+// Whether to spend the next `ns` in the browser driver: the run is sliced and
+// the guest clock is the host's. If true the caller must call SwitchTo itself
+// and return. The switch may not be made in here: Asyncify instruments a
+// function that only calls SwitchTo, and its result is then 0 while unwinding,
+// so the caller (not instrumented: it calls stop_rewind) would carry on.
+// False for waits not worth two stack switches.
 bool HostWaitsForGuest(uint64_t ns) {
 #if defined(R360_FIBER_SWITCHING) && !defined(R360_NATIVE)
   constexpr uint64_t kMinHostWaitNs = 250000ull;
@@ -637,7 +642,6 @@ bool HostWaitsForGuest(uint64_t ns) {
   g_host_yield = true;
   g_host_idle_us = uint32_t(ns / 1000u);
   ++g_host_yields;
-  SwitchTo(g_current, kFiberReady, 4u);
   return true;
 #else
   (void)ns;
@@ -690,6 +694,7 @@ bool GuestFiberIdle(uint64_t deadline_ns) {
   // In the page, the wait is the page's: it can paint, or rest.
   if (HostWaitsForGuest(until - now)) {
     g_idle_from_ns = now;
+    SwitchTo(g_current, kFiberReady, 4u);
     return true;  // unwinding; the value is not observed
   }
   if (!GuestClockIdleUntil(until)) return false;
@@ -764,8 +769,11 @@ void GuestFiberHostYieldIfDue() {
         if (until > now) {
           g_idle_ns += until - now;
           // In the page, the wait is the page's: it can paint, or rest.
-          if (!HostWaitsForGuest(until - now)) GuestClockIdleUntil(until);
-          else return;
+          if (HostWaitsForGuest(until - now)) {
+            SwitchTo(g_current, kFiberReady, 4u);
+            return;
+          }
+          GuestClockIdleUntil(until);
         }
       }
     }

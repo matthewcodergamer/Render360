@@ -636,10 +636,10 @@ uint32_t g_call_class_generation = 1, g_call_class_seen_generation = 0;
 }  // namespace
 R360_FIBER_LOCAL uint32_t g_tail_frames_active = 0;
 R360_FIBER_LOCAL bool g_pending_tail_valid = false;
-namespace {
 R360_FIBER_LOCAL uint32_t g_pending_tail_address = 0;
 R360_FIBER_LOCAL uint32_t g_pending_tail_flags = 0;
 R360_FIBER_LOCAL xe::cpu::Module* g_pending_tail_module = nullptr;
+namespace {
 
 bool TranslateNestedGuestAddress(uint32_t address, xe::cpu::Module* module) {
   // Guest call boundaries are where pending graphics interrupts run.
@@ -1019,6 +1019,47 @@ uint32_t JitCallTarget(uint32_t address) {
   if (!cached || !cached->jit.function || !cached->jit.builder_free) return 0;
   memo = {address, cached->jit.function, g_cache_epoch, GetWasmBackendExecutableContentEpoch()};
   ++g_translation_cache_hits;
+  return memo.function;
+}
+
+bool RunGuestTail(uint32_t address, xe::cpu::Module* module, uint32_t flags) {
+  return TranslateNestedGuestAddressOnce(address, module, flags);
+}
+
+uint32_t JitTailTarget(uint32_t address, uint32_t* segment) {
+  struct Memo { uint32_t address = 0, function = 0, segment = 0, cache_epoch = 0, content_epoch = 0; };
+  static std::array<Memo, 4096> memos;
+  *segment = 0;
+  if (StackHeadroom() < kMinNestedStackHeadroom || !JitEnabled()) return 0;
+  Memo& memo = memos[(address >> 2) & 4095u];
+  if (memo.address == address && memo.function && memo.cache_epoch == g_cache_epoch &&
+      memo.content_epoch == GetWasmBackendExecutableContentEpoch()) {
+    ++g_translation_cache_hits;
+    *segment = memo.segment;
+    return memo.function;
+  }
+  // As TranslateNestedGuestAddressFull resolves it.
+  uint32_t first_gpr = 0, begin = address, end = 0, prolog = 0;
+  if ((address & 3u) || IsKernelImportThunk(address) || MatchSharedEpilogReturnSignature(address, &first_gpr)) return 0;
+  if (!PreparedPeGuestFindRuntimeFunction(address, &begin, &end, &prolog) || end <= begin ||
+      uint64_t(end) - begin > kProbeGuestSize) {
+    begin = address;
+    end = 0;
+  }
+  const uint64_t owner_key = TranslationKey(begin, end, false);
+  uint32_t entry = address != begin ? address : 0u, at = 0;
+  const CachedTranslation* cached;
+  if (entry && g_missing_interior_entries.count(owner_key ^ (uint64_t(entry) * 0x9E3779B97F4A7C15ull))) {
+    cached = LookupTranslation(TranslationKey(address, end, true));
+    entry = 0;
+  } else {
+    cached = LookupTranslation(owner_key);
+  }
+  if (!cached || !cached->jit.function || !cached->jit.builder_free) return 0;
+  if (entry && !(at = JitInteriorSegment(cached->jit, entry))) return 0;
+  memo = {address, cached->jit.function, at, g_cache_epoch, GetWasmBackendExecutableContentEpoch()};
+  ++g_translation_cache_hits;
+  *segment = at;
   return memo.function;
 }
 

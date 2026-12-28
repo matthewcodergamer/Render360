@@ -258,6 +258,7 @@ export class XenosWebGpuBackend{
         descriptor.depthStencil={format:this.depthFormat(d.depthFormat-1),depthWriteEnabled:!!d.depthWrite,
           depthCompare:COMPARE[d.depthCompare],stencilFront:front,stencilBack:back,
           stencilReadMask:on?(d.stencilMasks>>>8)&0xFF:0xFF,stencilWriteMask:on?(d.stencilMasks>>>16)&0xFF:0};
+        if(d.topology>=3&&(d.depthBias||d.depthBiasSlope))Object.assign(descriptor.depthStencil,{depthBias:d.depthBias,depthBiasSlopeScale:d.depthBiasSlope});
       }
       entry.pipeline=this.device.createRenderPipeline(descriptor);
       this.stats.pipelines++;
@@ -969,7 +970,7 @@ function blendState(control){
 function parsePipelineDescription(w){
   return {vertexShader:w[0],pixelShader:w[1],topology:w[2],cullMode:w[3],frontFaceCw:w[4],depthCompare:w[5],depthWrite:w[6],
     stencil:w[7],stencilMasks:w[8],colorFormats:Array.from(w.subarray(9,13)),colorWriteMasks:w[13],
-    blendControl:Array.from(w.subarray(14,18)),depthFormat:w[18],msaaSamples:w[19]};
+    blendControl:Array.from(w.subarray(14,18)),depthFormat:w[18],msaaSamples:w[19],depthBias:w[20]|0,depthBiasSlope:w.length>21?new Float32Array(new Uint32Array([w[21]]).buffer)[0]:0};
 }
 
 function parseRenderTargets(w){

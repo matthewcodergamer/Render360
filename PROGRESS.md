@@ -19,6 +19,62 @@ Branch: `claude/xbox-360-emulator-optimization-74g72w`. Test title: Banjo-Tooie 
 - Shader path: Xenia SpirvShaderTranslator → Naga → WGSL. All shaders seen
   during loading compile in Chromium WebGPU (SwiftShader).
 
+## Playable: speed, sound, controls, WebGPU picture (2026-12-28)
+Banjo-Tooie now runs from launch through the menus and the opening into Spiral
+Mountain with sound. Speeds are CPU frames per second with nothing drawn, in
+Node on a 2-core cloud machine (deterministic clock, 1 ns per instruction);
+the machine is shared, so they vary by about 15 %.
+
+| Scene | Before | Now |
+| --- | --- | --- |
+| Title flyover | 28-40 | 60-85 |
+| Opening scenes | 28-30 | 50-70 |
+| Spiral Mountain, playing | 11 | 23-26 |
+
+The game itself never shows more than 30 frames per second. Not measured: any
+real GPU, phone or Mac (Chromium here draws with SwiftShader, on the CPU).
+
+CPU
+- Multiply-add, dot products, vector multiply / divide / convert / pack /
+  unpack, square roots and vector tests are generated code. They went to the
+  HIR executor one at a time, over a third of the time spent in gameplay.
+  `fmadd` stays exactly fused: the product of two singles is exact in a double.
+- A call from compiled code to compiled code is one step (it was seven);
+  `blr` is checked inline; `__savegprlr` / `__restgprlr` are one helper call;
+  tail calls run from a memo.
+- Loads and stores look up one flat table (`RefreshFastPage`) instead of
+  walking two levels and testing four conditions.
+- `LOAD_ALU_CONSTANT` no longer clears 80 KB, and a draw copies only the
+  registers written since the last one.
+
+- Fixed: a wait that was left to the page also ran in the emulator, and when
+  the time slice ended at the same moment the thread was switched twice and the
+  core crashed (`test-guest-fiber-spin-wait`).
+
+WebGPU
+- Render targets are as tall as the EDRAM they have (1280x256 for a tile, was
+  1280x2560); draws that use some of the bound targets keep them bound; clears
+  become load operations; uploads and texture loads run before the frame when
+  nothing in it used the old bytes. A scene of 341 draws went from 40 render
+  passes to 9.
+- Fixed: a tile's color came out as the depth buffer; decals (paths) were
+  missing, because polygon offsets were not applied.
+
+Sound
+- The render driver callback runs on a guest thread and may wait; XMA is
+  decoded with FFmpeg; an AudioWorklet plays a 48 kHz ring.
+
+Controls
+- `runtime/game-input.js`: touch overlay only where a finger is used, D-pad,
+  sliding, swipe camera; keyboard and mouse with rebinding; controllers with
+  analog triggers, rumble, hot-plug, four players.
+
+Tests: `test-guest-jit-differential` (138 instructions), `test-webgpu-render-passes`,
+`test-title-audio`, `test-xma-decoder`, `test-game-input-browser`,
+`test-guest-fiber-spin-wait`.
+The native app has the same renderer changes; they pass a compile check on
+Linux only.
+
 ## Loading time, memory and big-title limits (2026-12-28)
 Measured with original synthetic titles (`tests/support/synthetic-title.mjs`,
 no game data) on a desktop: Node, and headless Chromium through the page's ISO
@@ -46,8 +102,7 @@ launch path. No retail game and no phone was used for these numbers.
   `test-stfs-streaming-source`, `test-synthetic-title-boot`.
 - Native app: shares the core changes and has matching edits in `native/`.
   Those files pass a compile check on Linux only; build in Xcode before use.
-- Not addressed: XMA audio, the native CPU speed (interpreter, about 11 MIPS),
-  and the cost of a guest call (about 0.15-0.3 us each).
+- Not addressed: the native CPU speed (interpreter, about 11 MIPS).
 
 ## Fixed: Swap stall at ~58B instructions
 Root cause: the command processor ignored PM4 type-3 predication. D3D
@@ -168,36 +223,21 @@ Measured on a Banjo-Tooie main menu capture (2 frames; headless Chromium, SwiftS
 The menu is drawn in screen tiles (predicated tiling) and assembled by
 resolves, so the presented frame needs the resolve path.
 
-Opt-in in the browser: `?gpu=xenos` switches the page to the WebGPU play
-path. The software renderer then does no work, and each frame presents the
-swapped front buffer from the GPU.
-
-## Not yet
-- Speed: reaching gameplay takes ~1 hour headless with the software
-  renderer; the browser needs the WebGPU renderer and faster CPU emulation
-  to be playable in real time.
-- Audio: XMA decoding (Xenia uses FFmpeg's XMA/WMA Pro decoder).
-- Banjo's model looks small and partly fragmented in some frames.
+The default wherever the browser has WebGPU (`?gpu=software` selects the
+software renderer): the software renderer then does no work, and each frame
+presents the swapped front buffer from the GPU.
 
 ## Tests (latest build)
-- Regression runner: 61 of 70 pass. The 9 failures are pre-existing
-  foundation tests (fpu/vmx/wasm-backend probes, guest-control, translation
-  probe) and are unchanged by recent work.
+- Regression runner: 14 tests fail, the same ones as before this work
+  (fpu/vmx/wasm-backend probes, guest-control, translation probe, extracted-XEX
+  GPU traffic, two that need build outputs); all others pass.
 - Xenia PPC instruction suite with JIT forced: pass (1398 tests, 1406
   functions compiled).
-- Guest JIT differential test: pass (2920 cases, 73 instructions).
+- Guest JIT differential test: pass (138 instructions, over 80,000 cases).
 - `test-translation-window-consistency.mjs` fails before the window fix and
   passes after it.
 - `test-xenos-predication.mjs` fails before the predication fix and passes
   after it.
-
-## Not done yet
-- Interactive gameplay: reached and controllable headlessly; not yet at a
-  playable speed in the browser.
-- WebGPU real-time renderer: only the shader pipeline is proven; draws,
-  render targets, textures and resolves are not implemented. Frames come
-  from the CPU software renderer.
-- Audio: XMA decoding not implemented (XMA register window only).
 
 ## Native iOS app on the iPhone 11 (2026-10-17)
 

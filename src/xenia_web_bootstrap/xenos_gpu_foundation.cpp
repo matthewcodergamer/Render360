@@ -104,6 +104,10 @@ struct ShaderCapture {
 };
 
 std::array<uint32_t, kRegisterCount> g_regs{};
+// XenosSoftDraw::register_versions: the number of the last draw before each
+// block's last write.
+std::array<uint32_t, (kRegisterCount + kXenosRegisterBlock - 1u) / kXenosRegisterBlock> g_register_versions{};
+uint32_t g_register_version = 1;
 std::array<uint32_t, kRingCapacity> g_ring{};
 std::array<uint32_t, kFrameWidth * kFrameHeight> g_edram_linear{};
 std::array<uint8_t, kFrameBytes> g_frame{};
@@ -261,6 +265,7 @@ constexpr uint32_t kRegCoherStatusHost = 0x0A31;
 bool WriteRegister(uint32_t index, uint32_t value) {
   if (index >= g_regs.size()) { g_status = kStatusInvalid; return false; }
   g_regs[index] = value; ++g_register_writes;
+  g_register_versions[index / kXenosRegisterBlock] = g_register_version;
   if (index >= kRegScratchReg0 && index <= kRegScratchReg7) {
     // Scratch register write-back (D3D fences): copy to memory when enabled.
     const uint32_t scratch = index - kRegScratchReg0;
@@ -274,9 +279,25 @@ bool WriteRegister(uint32_t index, uint32_t value) {
   }
   return true;
 }
+// `count` registers from `index`, which are in range.
+bool WriteRegisters(uint32_t index, const uint32_t* values, uint32_t count) {
+  if (!count) return true;
+  const uint32_t end = index + count;
+  if ((index <= kRegScratchReg7 && end > kRegScratchReg0) ||
+      (index <= kRegCoherStatusHost && end > kRegCoherStatusHost)) {
+    for (uint32_t n = 0; n < count; ++n) if (!WriteRegister(index + n, values[n])) return false;
+    return true;
+  }
+  std::memcpy(&g_regs[index], values, count * sizeof(uint32_t));
+  g_register_writes += count;
+  for (uint32_t b = index / kXenosRegisterBlock; b <= (end - 1u) / kXenosRegisterBlock; ++b) g_register_versions[b] = g_register_version;
+  return true;
+}
 // Xenia CommandProcessor::MakeCoherent.
 void MakeCoherent() {
-  if (g_regs[kRegCoherStatusHost] & 0x80000000u) g_regs[kRegCoherStatusHost] = 0;
+  if (!(g_regs[kRegCoherStatusHost] & 0x80000000u)) return;
+  g_regs[kRegCoherStatusHost] = 0;
+  g_register_versions[kRegCoherStatusHost / kXenosRegisterBlock] = g_register_version;
 }
 ShaderCapture* ShaderForType(uint32_t type) {
   return type == kShaderVertex ? &g_vertex_shader : type == kShaderPixel ? &g_pixel_shader : nullptr;
@@ -365,6 +386,8 @@ bool ExecuteDraw(uint32_t opcode, const uint32_t* payload, uint32_t count) {
   XenosSoftDraw draw;
   draw.registers = g_regs.data();
   draw.register_count = kRegisterCount;
+  draw.register_versions = g_register_versions.data();
+  ++g_register_version;
   draw.draw_initiator = initiator;
   draw.index_base = index_base;
   draw.index_size = index_count;
@@ -402,8 +425,7 @@ bool WriteConstantGroup(uint32_t offset_type, const uint32_t* values, uint32_t c
     case 4: index += 0x2000u; break; default: g_status = kStatusUnsupported; return false;
   }
   if (index >= kRegisterCount || count > kRegisterCount - index) { g_status = kStatusInvalid; return false; }
-  for (uint32_t n = 0; n < count; ++n) if (!WriteRegister(index + n, values[n])) return false;
-  return true;
+  return WriteRegisters(index, values, count);
 }
 
 bool ExecuteBuffer(const uint32_t* words, uint32_t word_count, uint32_t depth) {
@@ -425,7 +447,11 @@ bool ExecuteBuffer(const uint32_t* words, uint32_t word_count, uint32_t depth) {
         std::fprintf(stderr, "R360_XENOS_FAULT type0 header=0x%08X base=0x%04X count=%u remaining=%u\n", header, base, count, word_count - i);
         SetFault(header_index, depth, kStatusInvalid); return false;
       }
-      for (uint32_t n = 0; n < count; ++n) if (!WriteRegister(one ? base : base + n, words[i + n])) {
+      if (!one) {
+        WriteRegisters(base, words + i, count);
+        i += count; continue;
+      }
+      for (uint32_t n = 0; n < count; ++n) if (!WriteRegister(base, words[i + n])) {
         SetFault(header_index, depth, kStatusInvalid); return false;
       }
       i += count; continue;
@@ -583,16 +609,16 @@ bool ExecuteBuffer(const uint32_t* words, uint32_t word_count, uint32_t depth) {
         if (!count) { handled = false; g_status = kStatusInvalid; break; }
         const uint32_t index = p[0] & 0xFFFFu, n = count - 1u;
         if (index >= kRegisterCount || n > kRegisterCount - index) { handled = false; g_status = kStatusInvalid; break; }
-        for (uint32_t q = 0; q < n && handled; ++q) handled = WriteRegister(index + q, p[q + 1]);
+        handled = WriteRegisters(index, p + 1, n);
         break;
       }
       case kPm4LoadAluConstant: {
         if (count < 3u) { handled = false; g_status = kStatusInvalid; break; }
         const uint32_t address = p[0] & 0x3FFFFFFFu, offset_type = p[1], n = p[2] & 0xFFFu;
         if (!n || n > kRegisterCount) { handled = false; g_status = kStatusInvalid; break; }
-        std::array<uint32_t, kRegisterCount> loaded{};
-        if (!ReadGuestWordsBE(address, loaded.data(), n)) { handled = false; g_status = kStatusInvalid; }
-        if (handled) handled = WriteConstantGroup(offset_type, loaded.data(), n); break;
+        static uint32_t loaded[0x1000];  // the 12-bit size field's range
+        if (!ReadGuestWordsBE(address, loaded, n)) { handled = false; g_status = kStatusInvalid; }
+        if (handled) handled = WriteConstantGroup(offset_type, loaded, n); break;
       }
       case kPm4ImLoad: {
         if (count < 2u) { handled = false; g_status = kStatusInvalid; break; }
@@ -667,7 +693,7 @@ bool Execute() {
   return true;
 }
 void Reset() {
-  g_regs.fill(0); g_ring.fill(0); g_frame.fill(0);
+  g_regs.fill(0); g_register_versions.fill(g_register_version); g_ring.fill(0); g_frame.fill(0);
   ResetShaderCapture(&g_vertex_shader); ResetShaderCapture(&g_pixel_shader);
   ClearFrame(0x101018FFu); g_status = kStatusIdle;
   g_ring_words = g_packets = g_register_writes = g_draws = g_presents = 0;
@@ -728,7 +754,7 @@ uint32_t r360_xenos_frontbuffer_height(){return render360::xenia_web::g_frontbuf
 uint32_t r360_xenos_frame_provenance(){return render360::xenia_web::FrameProvenance();}
 uint32_t r360_xenos_real_title_frame_ready(){const uint32_t need=render360::xenia_web::kFrameProvSwap|render360::xenia_web::kFrameProvVertexShader|render360::xenia_web::kFrameProvPixelShader|render360::xenia_web::kFrameProvFetchResources;const uint32_t p=render360::xenia_web::FrameProvenance();return((p&need)==need&&!(p&render360::xenia_web::kFrameProvBoundedRaster))?1u:0u;}
 uint32_t r360_xenos_register(uint32_t i){return i<render360::xenia_web::g_regs.size()?render360::xenia_web::g_regs[i]:0u;}
-uint32_t r360_xenos_set_register(uint32_t i,uint32_t v){if(i>=render360::xenia_web::g_regs.size())return 0;render360::xenia_web::g_regs[i]=v;return 1;}
+uint32_t r360_xenos_set_register(uint32_t i,uint32_t v){if(i>=render360::xenia_web::g_regs.size())return 0;render360::xenia_web::g_regs[i]=v;render360::xenia_web::g_register_versions[i/render360::xenia_web::kXenosRegisterBlock]=render360::xenia_web::g_register_version;return 1;}
 uintptr_t r360_xenos_shader_buffer(uint32_t t){const auto*s=render360::xenia_web::ShaderForExport(t);return s?(reinterpret_cast<uintptr_t>(s->words.data())):0u;}
 uint32_t r360_xenos_shader_dwords(uint32_t t){const auto*s=render360::xenia_web::ShaderForExport(t);return s?s->dword_count:0u;}
 uint32_t r360_xenos_shader_hash(uint32_t t){const auto*s=render360::xenia_web::ShaderForExport(t);return s?s->hash:0u;}

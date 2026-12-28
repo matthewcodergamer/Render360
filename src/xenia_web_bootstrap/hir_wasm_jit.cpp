@@ -336,7 +336,11 @@ class Emitter {
   bool EmitMulAdd(Instr* instr);
   bool EmitDotProduct(Instr* instr);
   bool EmitUnpack(Instr* instr);
+  bool EmitPack(Instr* instr);
   void Shuffle(const uint8_t lanes[16]) { Simd(0x0D); code_.raw(lanes, 16); }
+  // Byte order reversed in each 32-bit / 64-bit lane.
+  static constexpr uint8_t kSwap32[16] = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+  static constexpr uint8_t kSwap64[16] = {7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8};
   void V128Const(const uint8_t bytes[16]) { Simd(0x0C); code_.raw(bytes, 16); }
   void V128Const(const xe::vec128_t& v) { V128Const(v.u8); }
   void F32(float v) { code_.u8(oF32Const); code_.raw(&v, 4); }
@@ -347,6 +351,12 @@ class Emitter {
   }
   bool EmitNative(Instr* instr, uint32_t k, uint32_t source);
   void If(uint8_t type = kVoid) { code_.u8(oIf); code_.u8(type); ++extra_; }
+  // The branch emitted next is almost never (or almost always) taken. Engines
+  // then move the helper calls of slow paths out of the way and keep values
+  // in registers around them.
+  void Hint(bool likely) { hints_.emplace_back(uint32_t(code_.b.size()), uint8_t(likely)); }
+  void IfUnlikely() { Hint(false); If(); }
+  void BrIfUnlikely(uint32_t depth) { Hint(false); code_.u8(0x0D); code_.u32(depth); }
   void Else() { code_.u8(oElse); }
   void End() { code_.u8(oEnd); --extra_; }
   void BrTo(uint32_t depth) { code_.u8(oBr); code_.u32(depth); }
@@ -373,6 +383,7 @@ class Emitter {
 
   HIRBuilder* builder_;
   Bytes code_;
+  std::vector<std::pair<uint32_t, uint8_t>> hints_;  // code offset, likely
   std::vector<Segment> segments_;
   std::unordered_map<const Block*, uint32_t> block_segment_;
   std::unordered_map<const Value*, uint32_t> locals_;
@@ -411,7 +422,7 @@ class Emitter {
       Get(kLocAddr); I32(0xFFF); Op(oI32And); I32(int32_t(4096 - size)); Op(oI32GtU);
       Op(oI32Or);
     }
-    code_.u8(0x0D); code_.u32(0);
+    BrIfUnlikely(0);
     Get(kLocHost); Get(kLocAddr); Op(oI32Add); Set(kLocHost);
   }
   // Executor: intra-function control flow drops a pending expected-return
@@ -489,7 +500,7 @@ void Emitter::Jump(uint32_t k, uint32_t j) {
 // After a helper that may unwind: save locals and leave (SPILL segment).
 void Emitter::UnwindCheck(uint32_t k) {
   Call(kHState); I32(1); Op(oI32Eq);
-  If();
+  IfUnlikely();
   I32(int32_t(k)); Set(kLocResume);
   I32(int32_t(spill_)); Set(kLocPc);
   BrTo(DepthToLoop(k));
@@ -498,7 +509,7 @@ void Emitter::UnwindCheck(uint32_t k) {
 
 void Emitter::FaultCheck() {
   I32(int32_t(fault_)); Mem(oI32Load, 2, 0);
-  If();
+  IfUnlikely();
   I32(int32_t(kJitStatusFailed)); Op(oReturn);
   End();
 }
@@ -679,6 +690,7 @@ bool Emitter::EmitMulAdd(Instr* instr) {
     if (checks++) Op(oI32And);
   }
   if (checks) {
+    Hint(true);
     If(kF64);
     unfused();
     Else();
@@ -706,7 +718,7 @@ bool Emitter::EmitDotProduct(Instr* instr) {
   for (uint8_t i = 0; i < lanes; ++i) { Get(kLocTmpV); Simd(0x1F); code_.u8(i); Op(oF32Add); }
   if (!SetDest(instr)) return false;
   Get(LocalOf(d)); Op(oI32ReinterpretF32); I32(0x7FFFFFFF); Op(oI32And); I32(0x7F800000); Op(oI32Eq);
-  If();
+  IfUnlikely();
   const xe::vec128_t inf = xe::vec128i(0x7F800000u);
   Push(a); Simd(0xE0); V128Const(inf); Simd(0x43);
   Push(b); Simd(0xE0); V128Const(inf); Simd(0x43);
@@ -771,6 +783,48 @@ bool Emitter::EmitUnpack(Instr* instr) {
       Simd(lo ? 0xA8 : 0xA7); Set(kLocTmpV);
       static const uint8_t kSwapPairs[16] = {4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11};
       Get(kLocTmpV); Get(kLocTmpV); Shuffle(kSwapPairs);
+      return SetDest(instr);
+    }
+    default:
+      return Reject(instr);
+  }
+}
+
+// PACK (vector_semantics::Pack, vpkd3d128 / vpk*). The half-float and
+// packed-integer vertex formats stay with the executor.
+bool Emitter::EmitPack(Instr* instr) {
+  using namespace xe::cpu::hir;
+  namespace vs = vector_semantics;
+  const Value *d = instr->dest, *a = instr->src1.value, *b = instr->src2.value;
+  if (!d || d->type != VEC128_TYPE || !a || a->type != VEC128_TYPE) return Reject(instr);
+  const uint32_t flags = instr->flags, mode = flags & PACK_TYPE_MODE;
+  switch (mode) {
+    case PACK_TYPE_D3DCOLOR: case PACK_TYPE_SHORT_2: case PACK_TYPE_SHORT_4: {
+      // Clamped (maxps, then minps: a NaN becomes the minimum), then the low
+      // bytes picked out.
+      const bool color = mode == PACK_TYPE_D3DCOLOR;
+      V128Const(color ? vs::kXMM3333() : vs::kXMMPackSHORT_Min()); Push(a); Simd(0xEB); Set(kLocTmpV);
+      V128Const(color ? vs::kXMMPackD3DCOLORSat() : vs::kXMMPackSHORT_Max()); Get(kLocTmpV); Simd(0xEA);
+      V128Const(color ? vs::kXMMPackD3DCOLOR() : mode == PACK_TYPE_SHORT_2 ? vs::kXMMPackSHORT_2() : vs::kXMMPackSHORT_4());
+      Simd(0x0E);
+      return SetDest(instr);
+    }
+    case PACK_TYPE_8_IN_16: case PACK_TYPE_16_IN_32: {
+      if (!b || b->type != VEC128_TYPE) return Reject(instr);
+      const bool in_unsigned = IsPackInUnsigned(flags), out_unsigned = IsPackOutUnsigned(flags);
+      const bool saturate = IsPackOutSaturate(flags), bytes = mode == PACK_TYPE_8_IN_16;
+      if (in_unsigned ? !out_unsigned : !saturate) return Reject(instr);
+      for (const Value* v : {a, b}) {
+        Push(v);
+        if (!in_unsigned) continue;
+        // Into the range the signed-input narrowing keeps: clamped or cut.
+        V128Const(bytes ? xe::vec128i(0x00FF00FFu) : xe::vec128i(0x0000FFFFu));
+        Simd(!saturate ? 0x4E : bytes ? 0x97 : 0xB7);
+      }
+      Simd(bytes ? (out_unsigned ? 0x66 : 0x65) : (out_unsigned ? 0x86 : 0x85));
+      static const uint8_t kSwapHalves[16] = {2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13};
+      if (bytes) V128Const(vs::kXMMByteOrderMask()); else V128Const(kSwapHalves);
+      Simd(0x0E);
       return SetDest(instr);
     }
     default:
@@ -907,6 +961,8 @@ bool Emitter::EmitVector(Instr* instr, uint32_t source) {
       return EmitDotProduct(instr);
     case OPCODE_UNPACK:
       return EmitUnpack(instr);
+    case OPCODE_PACK:
+      return EmitPack(instr);
     case OPCODE_NEG:
       if (!is_vec(d) || !is_vec(a)) return Reject(instr);
       Push(a); Simd(0xE1);
@@ -1170,7 +1226,7 @@ bool Emitter::EmitGeneric(Instr* instr, uint32_t source) {
   I32(int32_t(source));
   Call(kHExec);
   Op(oI32Eqz);
-  If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+  IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
   if (instr->dest) {
     I32(int32_t(scratch_));
     LoadClass(ClassOf(instr->dest->type), 48);
@@ -1186,6 +1242,7 @@ bool Emitter::EmitInstr(Instr* instr, uint32_t k, uint32_t source) {
   if (EmitNative(instr, k, source)) return true;
   if (reject_opcode_ == 0xFD || IsControlFlow(instr->opcode->num)) return false;
   code_.b.resize(mark);
+  while (!hints_.empty() && hints_.back().first >= mark) hints_.pop_back();
   extra_ = extra;
   reject_opcode_ = 0;
   return EmitGeneric(instr, source);
@@ -1311,6 +1368,24 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         Op(oI32Add);
       }
       Set(kLocAddr);
+      if ((d->type == FLOAT32_TYPE || d->type == FLOAT64_TYPE) && (instr->flags & LOAD_STORE_BYTE_SWAP)) {
+        // Swapped in a vector register: the value is needed in one anyway.
+        const bool f64 = d->type == FLOAT64_TYPE;
+        code_.u8(oBlock); code_.u8(kV128); ++extra_;  // done
+        code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
+        PageWalk(f64 ? 8 : 4, false);
+        Get(kLocHost); Simd(f64 ? 0x5D : 0x5C); code_.u32(0); code_.u32(0);  // v128.load64_zero / load32_zero
+        BrTo(1);
+        code_.u8(oEnd); --extra_;
+        Get(kLocAddr); I32(int32_t(source));
+        if (f64) { Call(kHLd64); Simd(0x12); } else { I32(0); Call(kHLd32); Simd(0x11); }
+        FaultCheck();
+        code_.u8(oEnd); --extra_;
+        Set(kLocTmpV); Get(kLocTmpV); Get(kLocTmpV);
+        Shuffle(f64 ? kSwap64 : kSwap32);
+        Simd(f64 ? 0x21 : 0x1F); code_.u8(0);  // lane 0
+        return SetDest(instr);
+      }
       const uint32_t size = d->type == INT8_TYPE ? 1 : d->type == INT16_TYPE ? 2
                           : (d->type == INT64_TYPE || d->type == FLOAT64_TYPE) ? 8 : 4;
       const bool wide = size == 8;
@@ -1351,6 +1426,29 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       const uint32_t size = value->type == INT8_TYPE ? 1 : value->type == INT16_TYPE ? 2
                           : (value->type == INT64_TYPE || value->type == FLOAT64_TYPE) ? 8 : 4;
       const bool wide = size == 8;
+      if ((c == Cls::kF32 || c == Cls::kF64) && (instr->flags & LOAD_STORE_BYTE_SWAP)) {
+        const bool f64 = c == Cls::kF64;
+        Push(value); Simd(f64 ? 0x14 : 0x13); Tee(kLocTmpV); Get(kLocTmpV);  // splat
+        Shuffle(f64 ? kSwap64 : kSwap32); Set(kLocTmpV);
+        if (!PushAs(a, Cls::kI32)) return Reject(instr);
+        if (op == OPCODE_STORE_OFFSET) {
+          if (!PushAs(b, Cls::kI32)) return Reject(instr);
+          Op(oI32Add);
+        }
+        Set(kLocAddr);
+        code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // done
+        code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
+        PageWalk(size, true);
+        Get(kLocHost); Get(kLocTmpV); Simd(f64 ? 0x5B : 0x5A); code_.u32(0); code_.u32(0); code_.u8(0);  // store lane 0
+        BrTo(1);
+        code_.u8(oEnd); --extra_;
+        Get(kLocAddr); Get(kLocTmpV); Simd(f64 ? 0x1D : 0x1B); code_.u8(0);  // extract lane 0
+        I32(int32_t(source));
+        if (f64) { Call(kHSt64); } else { I32(0); Call(kHSt32); }
+        FaultCheck();
+        code_.u8(oEnd); --extra_;
+        return true;
+      }
       // Raw stored bits (after the optional byte swap) in kLocVal/kLocTmp64B.
       Push(value);
       if (instr->flags & LOAD_STORE_BYTE_SWAP) ByteSwap(c, value->type);
@@ -1869,7 +1967,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       Set(kLocTmp);
       UnwindCheck(k);
       Get(kLocTmp); Op(oI32Eqz);
-      If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
       if (instr->flags & CALL_TAIL) { I32(int32_t(kJitStatusReturned)); Op(oReturn); }
       if (conditional) {
         Else();
@@ -1914,7 +2012,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       UnwindCheck(k);
       // 0 failed, 1 continue, 2 reached a return.
       Get(kLocTmp); Op(oI32Eqz);
-      If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
       Get(kLocTmp); I32(2); Op(oI32Eq);
       If(); I32(int32_t(kJitStatusReturned)); Op(oReturn); End();
       if (conditional) {
@@ -1932,7 +2030,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       Set(kLocTmp);
       UnwindCheck(k);
       Get(kLocTmp); Op(oI32Eqz);
-      If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
       return true;
     }
     default:
@@ -1978,7 +2076,7 @@ bool Emitter::EmitSegment(uint32_t k) {
     Set(kLocTmp);
     UnwindCheck(k);
     Get(kLocTmp); Op(oI32Eqz);
-    If(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+    IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
     // Resumed here after a rewind: the branch target has not run yet.
     I32(0); Set(kLocResumed);
     Get(kLocPending); Set(kLocPc);
@@ -2133,6 +2231,7 @@ bool Emitter::Compile(std::vector<uint8_t>* out) {
   // Entry: rewinding -> RESTORE, else the requested entry segment (0 unless
   // the interpreter is handing over mid-run), which is then cleared.
   Call(kHState); I32(2); Op(oI32Eq);
+  Hint(false);
   If(kI32); I32(int32_t(restore_)); Else(); I32(int32_t(entry_slot_)); Mem(oI32Load, 2, 0); End();
   Set(kLocPc);
   I32(int32_t(entry_slot_)); I32(0); Mem(oI32Store, 2, 0);
@@ -2203,6 +2302,19 @@ bool Emitter::Compile(std::vector<uint8_t>* out) {
   for (uint8_t t : local_types_) add_local(t);
   body.u32(uint32_t(runs.size()));
   for (const auto& r : runs) { body.u32(r.first); body.u8(r.second); }
+  if (!hints_.empty()) {
+    Bytes section;
+    section.str("metadata.code.branch_hint");
+    section.u32(1);
+    section.u32(kHelperCount);  // the function
+    section.u32(uint32_t(hints_.size()));
+    for (const auto& [at, likely] : hints_) {  // offsets count from the locals
+      section.u32(uint32_t(body.b.size()) + at);
+      section.u32(1);
+      section.u8(likely);
+    }
+    module.section(0, section);
+  }
   body.append(code_);
   Bytes code_section;
   code_section.u32(1);

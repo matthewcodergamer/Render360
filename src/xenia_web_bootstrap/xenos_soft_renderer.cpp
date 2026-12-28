@@ -1230,6 +1230,11 @@ uint64_t MonotonicNs() {
   return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
 bool RenderXenosDrawUntimed(const XenosSoftDraw& draw);
+// Of Registers(), which nothing else writes.
+XenosRegisterCopy& RegisterCopy() {
+  static XenosRegisterCopy copy;
+  return copy;
+}
 bool RenderXenosDraw(const XenosSoftDraw& draw) {
   if (!g_rasterize) {
     // WebGPU play path: the software renderer does no work at all.
@@ -1249,8 +1254,7 @@ bool RenderXenosDrawUntimed(const XenosSoftDraw& draw) {
   // work at all; the command processor still executes every packet.
   if (!g_rasterize) return true;
   RegisterFile& regs = Registers();
-  const uint32_t count = std::min<uint32_t>(draw.register_count, RegisterFile::kRegisterCount);
-  std::memcpy(regs.values, draw.registers, count * sizeof(uint32_t));
+  RegisterCopy().Update(regs.values, RegisterFile::kRegisterCount, draw);
   const auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   switch (mode) {
     case xenos::EdramMode::kColorDepth:
@@ -1279,8 +1283,7 @@ void ResetXenosSoftRenderer() {
 // 16 interpolators.
 bool ShadeXenosVertices(const XenosSoftDraw& draw, std::vector<float>& out, uint32_t* vertex_count) {
   RegisterFile& regs = Registers();
-  const uint32_t count_regs = std::min<uint32_t>(draw.register_count, RegisterFile::kRegisterCount);
-  std::memcpy(regs.values, draw.registers, count_regs * sizeof(uint32_t));
+  RegisterCopy().Update(regs.values, RegisterFile::kRegisterCount, draw);
   reg::VGT_DRAW_INITIATOR init;
   init.value = draw.draw_initiator;
   const uint32_t count = init.num_indices;

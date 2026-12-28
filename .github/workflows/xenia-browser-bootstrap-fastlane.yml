@@ -17,6 +17,17 @@ on:
       - 'prepare-xenia-arena-overlay.py'
       - 'prepare-hir-fiber-locals-overlay.py'
       - 'render360-guest-fibers.mjs'
+      - 'render360-guest-jit.mjs'
+      - 'prepare-hir-jit-overlay.py'
+      - 'prepare-xenia-ppc-spin-hint-overlay.py'
+      - 'fetch-xenia.sh'
+      - 'xenia-ppc-sources.sh'
+      - 'test-guest-jit-differential.mjs'
+      - 'test-guest-jit-osr.mjs'
+      - 'test-guest-fiber-spin-wait.mjs'
+      - 'test-webgpu-shared-memory.mjs'
+      - 'test-xma-decoder.mjs'
+      - 'tests/xma-encoder.mjs'
       - 'test-xenos-wait-resume.mjs'
       - 'test-xenia-ppc-instruction-suite.mjs'
       - 'test-core-trap-recovery.mjs'
@@ -199,6 +210,15 @@ jobs:
           timeout 600s node ./test-xenia-ppc-instruction-suite.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm 2>ppc-suite-stderr.log \
             || { tail -n 40 ppc-suite-stderr.log; exit 1; }
 
+      - name: Compare generated code with the HIR executor
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test in jit-differential jit-osr fiber-spin-wait; do
+            timeout 300s node ./test-guest-$test.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm 2>jit-stderr.log \
+              || { tail -n 40 jit-stderr.log; exit 1; }
+          done
+
       - name: Show compiler cache statistics
         if: always()
         run: ccache --show-stats || true
@@ -259,6 +279,11 @@ jobs:
         run: |
           timeout 90s node ./test-guest-memory-release.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
           timeout 90s node ./test-gpu-texture-memory-limit.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
+
+      - name: Verify GPU uploads and XMA sound decoding
+        run: |
+          timeout 90s node ./test-webgpu-shared-memory.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
+          timeout 180s node ./test-xma-decoder.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm
 
       - name: Verify disc streaming, large executables and thread churn
         run: |

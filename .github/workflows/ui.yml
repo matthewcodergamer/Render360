@@ -28,6 +28,11 @@ on:
       - 'render360-guest-fibers.mjs'
       - 'render360-webgpu-backend.mjs'
       - 'render360-webgpu-play.mjs'
+      - 'render360-audio.mjs'
+      - 'test-webgpu-render-passes.mjs'
+      - 'test-title-audio.mjs'
+      - 'test-game-input-browser.mjs'
+      - 'tools/browser-test.mjs'
       - 'test-perf-overlay.mjs'
       - 'render360-browser-modern-iso-bridge.mjs'
       - 'render360-browser-thread-scheduler.mjs'
@@ -75,6 +80,11 @@ on:
       - 'render360-guest-fibers.mjs'
       - 'render360-webgpu-backend.mjs'
       - 'render360-webgpu-play.mjs'
+      - 'render360-audio.mjs'
+      - 'test-webgpu-render-passes.mjs'
+      - 'test-title-audio.mjs'
+      - 'test-game-input-browser.mjs'
+      - 'tools/browser-test.mjs'
       - 'test-perf-overlay.mjs'
       - 'render360-browser-modern-iso-bridge.mjs'
       - 'render360-browser-thread-scheduler.mjs'
@@ -129,6 +139,8 @@ jobs:
           node --check render360-guest-fibers.mjs
           node --check render360-webgpu-backend.mjs
           node --check render360-webgpu-play.mjs
+          node --check render360-audio.mjs
+          node --check runtime/game-input.js
           node --check render360-browser-thread-scheduler.mjs
           node --check render360-browser-ppc-session.mjs
           node --check render360-browser-title-runtime.mjs
@@ -144,6 +156,10 @@ jobs:
           node test-runtime-asset-identity.mjs
       - name: Regress performance overlay phase accounting
         run: node test-perf-overlay.mjs
+      - name: Regress WebGPU render passes and the sound player
+        run: |
+          node test-webgpu-render-passes.mjs
+          node test-title-audio.mjs
       - name: Regress Xenos runtime inspection caching
         run: node test-runtime-inspection-cache.mjs
       - name: Verify checked-in package WASM artifact
@@ -158,3 +174,17 @@ jobs:
         run: node test-persistent-ppc-session.mjs
       - name: Regress deployed guest scheduler
         run: node test-browser-thread-scheduler.mjs
+  game-controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install headless Chromium
+        run: |
+          npm install --global playwright@1.63.0
+          playwright install --with-deps chromium
+      - name: Regress touch, keyboard, mouse and controller input
+        run: node test-game-input-browser.mjs

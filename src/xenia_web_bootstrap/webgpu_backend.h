@@ -89,6 +89,9 @@ struct WebGpuPipelineDescription {
   uint32_t blend_control[4];   // RB_BLENDCONTROL & 0x1FFF1FFF per render target
   uint32_t depth_format;       // xenos::DepthRenderTargetFormat + 1, 0: no depth
   uint32_t msaa_samples;       // xenos::MsaaSamples
+  // Polygon offset (decals, shadows): host depth bias units and slope scale.
+  int32_t depth_bias;
+  float depth_bias_slope;
 };
 
 // Bound render targets, keyed like Xenia's RenderTargetCache: EDRAM base

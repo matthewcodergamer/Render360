@@ -499,6 +499,8 @@ struct GroupLayout {
 struct PipelineDescription {
   uint32_t vertex_shader, pixel_shader, topology, cull_mode, front_face_cw, depth_compare, depth_write, stencil,
       stencil_masks, color_formats[4], color_write_masks, blend_control[4], depth_format, msaa_samples;
+  int32_t depth_bias;
+  float depth_bias_slope;
 };
 
 struct Pipeline {
@@ -1127,6 +1129,10 @@ class BackendImpl final : public Backend {
       ds.stencilBack = back;
       ds.stencilReadMask = on ? (d.stencil_masks >> 8) & 0xFF : 0xFF;
       ds.stencilWriteMask = on ? (d.stencil_masks >> 16) & 0xFF : 0;
+      if (d.topology >= 3) {
+        ds.depthBias = d.depth_bias;
+        ds.depthBiasSlopeScale = d.depth_bias_slope;
+      }
       rd.depthStencil = &ds;
     }
     PushScope();

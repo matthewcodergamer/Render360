@@ -245,6 +245,27 @@ namespace rxj = render360::xenia_web;
 extern "C" {
 #define R360_JIT_HELPER(name) __attribute__((used, export_name("r360_jit_h_" #name)))
 
+static __attribute__((noinline)) void JitNoteFailedRun(uint32_t status) {
+  using namespace rxj;
+  if (status != kJitStatusFailed || !g_jit_fail_kind) return;
+  HIRCorrectnessResult failure;
+  failure.blocker_kind = g_jit_fail_kind;
+  failure.blocker_opcode = g_jit_fail_opcode;
+  failure.blocker_address = g_jit_fail_address;
+  RecordPendingNestedFailure(failure);
+}
+// A tail call out of a function that a caller above is running: that caller
+// makes it once the function has returned (TranslateNestedGuestAddress).
+static inline __attribute__((always_inline)) bool JitDeferTail(uint32_t target, uint32_t flags, xe::cpu::Module* module) {
+  using namespace rxj;
+  if (!(flags & xe::cpu::hir::CALL_TAIL) || !g_tail_frames_active || g_pending_tail_valid) return false;
+  g_next_guest_return_valid = false;
+  g_pending_tail_valid = true;
+  g_pending_tail_address = target;
+  g_pending_tail_flags = flags;
+  g_pending_tail_module = module;
+  return true;
+}
 // A plain call from compiled code to compiled code: in one frame, what
 // ResolveAddressCallWithNestedFailure, TranslateNestedGuestAddress,
 // ExecuteCachedTranslation, ExecuteHIRCorrectnessProbe and JitRun do for it.
@@ -271,14 +292,28 @@ static inline __attribute__((always_inline)) uint32_t JitFastCall(uint32_t targe
       uint32_t(reinterpret_cast<uintptr_t>(g_active_context)));
   g_execution_depth = depth;
   bool ok = status == kJitStatusReturned;
-  if (ok) {
-    if (g_pending_tail_valid) ok = RunPendingGuestTails();
-  } else if (status == kJitStatusFailed && g_jit_fail_kind) {
-    HIRCorrectnessResult failure;
-    failure.blocker_kind = g_jit_fail_kind;
-    failure.blocker_opcode = g_jit_fail_opcode;
-    failure.blocker_address = g_jit_fail_address;
-    RecordPendingNestedFailure(failure);
+  if (!ok) JitNoteFailedRun(status);
+  // Functions the called one ended by jumping to (r360_jit_h_call* below) run
+  // in its place.
+  while (ok && g_pending_tail_valid) {
+    g_pending_tail_valid = false;
+    const uint32_t tail_address = g_pending_tail_address, tail_flags = g_pending_tail_flags;
+    xe::cpu::Module* const tail_module = g_pending_tail_module;
+    MaybeDeliverGuestInterrupts();  // functions can loop through tail calls
+    uint32_t segment = 0;
+    const uint32_t tail = JitTailTarget(tail_address, &segment);
+    if (!tail) {
+      ok = RunGuestTail(tail_address, tail_module, tail_flags);
+      continue;
+    }
+    g_execution_depth = depth + 1;
+    g_pending_logical_depth_valid = false;
+    g_jit_entry_segment = segment;
+    const uint32_t tail_status = reinterpret_cast<uint32_t (*)(uint32_t)>(uintptr_t(tail))(
+        uint32_t(reinterpret_cast<uintptr_t>(g_active_context)));
+    g_execution_depth = depth;
+    ok = tail_status == kJitStatusReturned;
+    if (!ok) JitNoteFailedRun(tail_status);
   }
   --g_tail_frames_active;
   g_pending_tail_valid = false;
@@ -291,6 +326,7 @@ static inline __attribute__((always_inline)) uint32_t JitFastCall(uint32_t targe
 R360_JIT_HELPER(call) uint32_t r360_jit_h_call(uint32_t symbol, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
   auto* function = reinterpret_cast<xe::cpu::Function*>(uintptr_t(symbol));
+  if (JitDeferTail(function->address(), flags, function->module())) return 1;
   if (const uint32_t called = JitFastCall(function->address(), flags, source); called != 2) return called;
   if (rxj::ResolveFunctionCallWithNestedFailure(function, flags)) return 1;
   rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
@@ -299,6 +335,7 @@ R360_JIT_HELPER(call) uint32_t r360_jit_h_call(uint32_t symbol, uint32_t flags, 
 // CALL without a symbol: the executor's decoded direct-branch fallback.
 R360_JIT_HELPER(call_addr) uint32_t r360_jit_h_call_addr(uint32_t target, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
+  if (JitDeferTail(target, flags, nullptr)) return 1;
   if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return called;
   if (rxj::g_address_resolver && rxj::ResolveAddressCallWithNestedFailure(target, flags)) return 1;
   rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
@@ -308,6 +345,7 @@ R360_JIT_HELPER(call_indirect) uint32_t r360_jit_h_call_indirect(uint32_t target
   rxj::g_current_source_address = source;
   // A bclr that reaches here is not the return (checked inline).
   if (!(flags & xe::cpu::hir::CALL_POSSIBLE_RETURN)) {
+    if (JitDeferTail(target, flags, nullptr)) return 2;
     if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return called;
   }
   bool reached_return = false, block_terminated = false;

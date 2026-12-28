@@ -276,4 +276,4 @@ PORTAL
 
 ## Legal / project scope
 
-Render360 does not include commercial Xbox 360 games, copyrighted title assets, keys or firmware. Use only content you are legally permitted to use. Xenia-derived portions remain subject to upstream Xenia licensing terms; see `LICENSE_XENIA.txt`.
+Render360 does not include commercial Xbox 360 games, copyrighted title assets, keys or firmware. Use only content you are legally permitted to use. Xenia-derived portions remain subject to upstream Xenia licensing terms; see `LICENSE_XENIA.txt`. XMA sound is decoded with FFmpeg's WMA Pro decoder (Xenia's fork, fetched by `fetch-xenia.sh`), used under the LGPL 2.1 or later.

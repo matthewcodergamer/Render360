@@ -4,6 +4,7 @@
 // recording into the command stream (webgpu_backend.h) instead of a Vulkan
 // command buffer. Render targets follow Xenia's host render target path.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -672,8 +673,8 @@ void WebGpuSwap(const uint32_t* fetch_constant) {
 bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   if (!g_mode) return false;
   RegisterFile& regs = Regs();
-  const uint32_t count = std::min<uint32_t>(draw.register_count, RegisterFile::kRegisterCount);
-  std::memcpy(regs.values, draw.registers, count * sizeof(uint32_t));
+  static XenosRegisterCopy register_copy;
+  register_copy.Update(regs.values, RegisterFile::kRegisterCount, draw);
   const auto edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode == xenos::EdramMode::kCopy) {
     Resolve();
@@ -761,6 +762,18 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
     description.blend_control[i] = regs[reg::RB_BLENDCONTROL::rt_register_indices[i]] & 0x1FFF1FFFu;
   }
   description.msaa_samples = uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples);
+  if (depth_used && primitive_polygonal && !rectangle_list) {
+    // As Xenia's VulkanCommandProcessor sets its dynamic depth bias.
+    float scale, offset;
+    draw_util::GetPreferredFacePolygonOffset(regs, true, scale, offset);
+    offset *= regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24S8
+                  ? draw_util::kD3D10PolygonOffsetFactorUnorm24
+                  : draw_util::kD3D10PolygonOffsetFactorFloat24;
+    scale *= xenos::kPolygonOffsetScaleSubpixelUnit;
+    constexpr float kMaxBias = float(1 << 24);
+    if (std::isfinite(offset)) description.depth_bias = int32_t(std::lround(std::clamp(offset, -kMaxBias, kMaxBias)));
+    if (std::isfinite(scale)) description.depth_bias_slope = scale;
+  }
 
   // Viewport and scissor in render target pixels (origin top-left, no
   // resolution scale). WebGPU clip space has Y up like Direct3D 12, so the

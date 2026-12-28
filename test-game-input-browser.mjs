@@ -73,6 +73,7 @@ for(const name of ['iPhone 11 landscape','iPhone 11']){
   const free=await page.evaluate(()=>{for(let y=innerHeight*.3;y<innerHeight*.8;y+=10)for(let x=innerWidth*.55;x<innerWidth*.98;x+=10){const near=[...document.querySelectorAll('#controllerLayer [data-key],.stick,.dpad')].some(e=>{const r=e.getBoundingClientRect();return x>r.left-30&&x<r.right+30&&y>r.top-30&&y<r.bottom+30;});if(!near)return {x,y};}return null;});
   expect(free,`${name}: no room to drag the camera`);
   await touch('touchStart',[free]);
+  // Some Chromium versions report no movement for driven moves of a captured mouse.
   let turned=0;for(let i=1;i<=10;i++){await touch('touchMove',[{x:free.x+i*9,y:free.y}]);await settle(16);turned=Math.max(turned,(await read()).rx);}
   expect(turned>.25,`${name}: camera drag: ${turned}`);
   await touch('touchEnd',[]);await settle(80);expect((await read()).rx===0,`${name}: the camera stops with the finger`);
@@ -97,7 +98,8 @@ for(const name of ['iPhone 11 landscape','iPhone 11']){
   // Click the game: the mouse steers the camera and its buttons pull triggers.
   await page.mouse.click(640,400);await settle(300);
   expect(await page.evaluate(()=>document.pointerLockElement?.id==='runtimeView'),'desktop: the click captures the mouse');
-  let turned=0;for(let i=1;i<=15;i++){await page.mouse.move(640+i*14,400);await settle(16);turned=Math.max(turned,(await read()).rx);}
+  // Some Chromium versions report no movement for driven moves of a captured mouse.
+  let turned=0;for(let i=1;i<=15;i++){await page.evaluate(()=>dispatchEvent(new MouseEvent('mousemove',{movementX:14})));await settle(16);turned=Math.max(turned,(await read()).rx);}
   expect(turned>.25,`desktop: mouse camera: ${turned}`);await settle(150);expect((await read()).rx===0,'desktop: the camera stops with the mouse');
   await page.mouse.down();await settle();s=await read();expect(s.keys!=='',`desktop: mouse button: ${JSON.stringify(s)}`);await page.mouse.up();
   await page.evaluate(()=>document.exitPointerLock());await settle(200);

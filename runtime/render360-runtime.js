@@ -41,7 +41,7 @@ export class Render360Runtime extends EventTarget{
     this.startTelemetry();return this;
   }
   contract(){return {release:RENDER360_RELEASE,minCoreBuild:REQUIRED_CORE_BUILD,minAbi:REQUIRED_ABI,loadedCoreBuild:this.core?.exports?this.core.buildVersion:null,loadedAbi:this.core?.exports?this.core.abiVersion:null,coreSource:this.core?.source||'loading',stfsExtraction:this.core?.exports?this.core.stfsExtractionMode:'loading',nativeStfsExtraction:Boolean(this.core?.nativeStfsExtraction),inputs:['iso','xex','live','pirs','con'],contentBridge:{...CONTENT_BRIDGE}};}
-  configure(config={}){this.launchConfig={...this.launchConfig,...config};return this.launchConfig;}
+  configure(config={}){this.launchConfig={...this.launchConfig,...config};this.emit('configured',{config:this.launchConfig});return this.launchConfig;}
   bindSource(gameId,file){if(gameId&&file)this.sources.set(gameId,file);}
   getSource(gameId){return this.sources.get(gameId)||null;}
   unbindSource(gameId){this.sources.delete(gameId);}

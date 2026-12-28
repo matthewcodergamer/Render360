@@ -1,5 +1,6 @@
 // Render360 guest JIT: finalized Xenia HIR -> WebAssembly (see hir_wasm_jit.h).
 #include "hir_wasm_jit.h"
+#include "guest_fibers.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -259,7 +260,8 @@ class Emitter {
   bool Compile(std::vector<uint8_t>* out);
   uint32_t reject_opcode() const { return reject_opcode_; }
   bool uses_exec() const { return uses_exec_; }
-  bool osr_capable() const { return osr_capable_; }
+  std::vector<bool>& entries() { return entries_; }
+  std::vector<std::pair<uint32_t, uint32_t>>& interior() { return interior_; }
 
  private:
   struct Segment {
@@ -359,7 +361,9 @@ class Emitter {
   uint32_t extra_ = 0;
   uint32_t reject_opcode_ = 0;
   bool uses_exec_ = false;
-  bool osr_capable_ = false;
+  std::vector<bool> entries_;
+  std::vector<std::pair<uint32_t, uint32_t>> interior_;
+  void FindEntries();
   uint32_t entry_slot_ = 0, poll_source_ = 0;
   // First guest address in segment k.
   uint32_t SegmentSource(uint32_t k) const {
@@ -1029,6 +1033,13 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
     case OPCODE_DEBUG_BREAK_TRUE: case OPCODE_TRAP: case OPCODE_TRAP_TRUE:
       return true;  // Xenia logs/ignores these (executor prints the trap).
     case OPCODE_CACHE_CONTROL:
+      if (instr->flags == kSpinHintCacheControl) {
+        // Poll at the next guest call or backward branch.
+        I32(int32_t(GuestSpinHintFlagAddress())); I32(1); Mem(oI32Store, 2, 0);
+        I32(int32_t(GuestInterruptPollAddress())); I32(63); Mem(oI32Store, 2, 0);
+        I32(1); Set(kLocBudget);
+        return true;
+      }
       switch (static_cast<CacheControlType>(instr->flags)) {
         case CACHE_CONTROL_TYPE_DATA_TOUCH:
         case CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE:
@@ -1770,6 +1781,90 @@ bool Emitter::EmitSegment(uint32_t k) {
   return true;
 }
 
+// Block heads that can be entered with nothing but the PPCContext: liveness of
+// the values and HIR locals that cross blocks. Most functions have none; one
+// with a few (Banjo-Tooie's 0x822D00C8, entered by a tail branch 60 times a
+// frame) used to be interpreted from every interior entry.
+void Emitter::FindEntries() {
+  using namespace xe::cpu::hir;
+  std::unordered_map<const Block*, uint32_t> index;
+  std::vector<Block*> blocks;
+  for (Block* b = builder_->first_block(); b; b = b->next) {
+    index[b] = uint32_t(blocks.size());
+    blocks.push_back(b);
+  }
+  const uint32_t count = uint32_t(blocks.size());
+  std::vector<std::vector<uint32_t>> predecessors(count);
+  // Cross-block value -> blocks using it; local -> blocks reading it before
+  // any store of their own, and blocks storing it.
+  std::unordered_map<const Value*, std::vector<uint32_t>> uses, stores;
+  for (uint32_t b = 0; b < count; ++b) {
+    if (b + 1 < count) predecessors[b + 1].push_back(b);
+    for (Instr* i = blocks[b]->instr_head; i; i = i->next) {
+      const uint32_t op = i->opcode->num;
+      const Label* label = op == OPCODE_BRANCH ? i->src1.label
+                           : op == OPCODE_BRANCH_TRUE || op == OPCODE_BRANCH_FALSE ? i->src2.label
+                                                                                   : nullptr;
+      if (label && label->block) predecessors[index[label->block]].push_back(b);
+      const auto sig = i->opcode->signature;
+      const Value* operands[3] = {
+          GET_OPCODE_SIG_TYPE_SRC1(sig) == OPCODE_SIG_TYPE_V ? i->src1.value : nullptr,
+          GET_OPCODE_SIG_TYPE_SRC2(sig) == OPCODE_SIG_TYPE_V ? i->src2.value : nullptr,
+          GET_OPCODE_SIG_TYPE_SRC3(sig) == OPCODE_SIG_TYPE_V ? i->src3.value : nullptr};
+      const auto stored_here = [&](const Value* slot) {
+        const auto it = stores.find(slot);
+        return it != stores.end() && it->second.back() == b;
+      };
+      for (int n = 0; n < 3; ++n) {
+        const Value* v = operands[n];
+        if (!v || v->IsConstant()) continue;
+        if (op == OPCODE_STORE_LOCAL && n == 0) continue;
+        if (!v->def) {
+          if (!stored_here(v)) uses[v].push_back(b);
+        } else if (v->def->block != blocks[b]) {
+          uses[v].push_back(b);
+        }
+      }
+      if (op == OPCODE_STORE_LOCAL && !stored_here(i->src1.value)) stores[i->src1.value].push_back(b);
+    }
+  }
+  std::vector<bool> live_in(count, false);
+  for (const auto& [value, readers] : uses) {
+    std::vector<bool> defines(count, false), seen(count, false);
+    if (value->def) {
+      const auto it = index.find(value->def->block);
+      if (it != index.end()) defines[it->second] = true;
+    }
+    if (const auto it = stores.find(value); it != stores.end()) {
+      for (const uint32_t b : it->second) defines[b] = true;
+    }
+    std::vector<uint32_t> work(readers);
+    while (!work.empty()) {
+      const uint32_t b = work.back();
+      work.pop_back();
+      if (seen[b]) continue;
+      seen[b] = live_in[b] = true;
+      for (const uint32_t p : predecessors[b]) {
+        if (!defines[p]) work.push_back(p);
+      }
+    }
+  }
+  entries_.assign(real_, false);
+  for (uint32_t b = 0; b < count; ++b) {
+    const uint32_t segment = block_segment_[blocks[b]];
+    entries_[segment] = !live_in[b];
+    if (live_in[b] || !segment) continue;
+    for (Instr* i = blocks[b]->instr_head; i; i = i->next) {
+      if (i->opcode->num == OPCODE_SOURCE_OFFSET) {
+        interior_.emplace_back(uint32_t(i->src1.offset), segment);
+        break;
+      }
+      if (i->opcode->num != OPCODE_COMMENT && i->opcode->num != OPCODE_NOP) break;
+    }
+  }
+  std::sort(interior_.begin(), interior_.end());
+}
+
 bool Emitter::Compile(std::vector<uint8_t>* out) {
   counter_ = JitInstructionCounterAddress();
   fault_ = JitFaultAddress();
@@ -1781,21 +1876,7 @@ bool Emitter::Compile(std::vector<uint8_t>* out) {
   poll_source_ = JitPollSourceAddress();
   if (!Plan()) return false;
   AllocateTemporaries();
-  // Block-local values only: every block head is a valid entry.
-  using namespace xe::cpu::hir;
-  osr_capable_ = true;
-  for (Block* block = builder_->first_block(); block && osr_capable_; block = block->next) {
-    for (Instr* i = block->instr_head; i && osr_capable_; i = i->next) {
-      const auto sig = i->opcode->signature;
-      const Value* operands[3] = {
-          GET_OPCODE_SIG_TYPE_SRC1(sig) == OPCODE_SIG_TYPE_V ? i->src1.value : nullptr,
-          GET_OPCODE_SIG_TYPE_SRC2(sig) == OPCODE_SIG_TYPE_V ? i->src2.value : nullptr,
-          GET_OPCODE_SIG_TYPE_SRC3(sig) == OPCODE_SIG_TYPE_V ? i->src3.value : nullptr};
-      for (const Value* v : operands) {
-        if (v && !v->IsConstant() && (!v->def || v->def->block != block)) osr_capable_ = false;
-      }
-    }
-  }
+  FindEntries();
 
   // Function body (after the local declarations, which depend on it).
   // Entry: rewinding -> RESTORE, else the requested entry segment (0 unless
@@ -1959,7 +2040,8 @@ uint32_t RequestCompile(HIRBuilder* builder, JitSlot* slot) {
   }
   const uint32_t request = g_next_request++;
   slot->builder_free = !emitter.uses_exec();
-  slot->osr_capable = emitter.osr_capable();
+  slot->entries = std::move(emitter.entries());
+  slot->interior = std::move(emitter.interior());
   slot->state = 1;
   slot->request = request;
   g_pending[request] = slot;
@@ -1981,6 +2063,10 @@ uint32_t RequestCompile(HIRBuilder* builder, JitSlot* slot) {
 void JitSetCandidate(HIRBuilder* builder, JitSlot* slot) {
   g_candidate_builder = builder;
   g_candidate_slot = slot;
+}
+
+const JitSlot* JitCandidateSlot(HIRBuilder* builder) {
+  return g_candidate_builder == builder ? g_candidate_slot : nullptr;
 }
 
 uint32_t JitTakeFunction(HIRBuilder* builder) {
@@ -2039,14 +2125,20 @@ JitSlot* JitTakeOsrSlot(HIRBuilder* builder) {
 
 // Bit 0: long runs, bit 1: interior entries.
 uint32_t g_osr_enabled = 3;
-uint32_t JitOsrFunction(HIRBuilder* builder, JitSlot* slot, bool hot) {
+uint32_t JitInteriorSegment(const JitSlot& slot, uint32_t address) {
+  if (!slot.function || !g_mode || !(g_osr_enabled & 2u)) return 0;
+  const auto it = std::lower_bound(slot.interior.begin(), slot.interior.end(),
+                                   std::make_pair(address, 0u));
+  return it != slot.interior.end() && it->first == address ? it->second : 0u;
+}
+uint32_t JitOsrFunction(HIRBuilder* builder, JitSlot* slot, bool hot, uint32_t segment) {
   if (!slot || !g_mode || !g_compiler || !(g_osr_enabled & (hot ? 1u : 2u))) return 0;
   if (!slot->function) {
     if (slot->state) return 0;  // pending or not compilable
     if (!hot && ++slot->runs < g_hot_threshold) return 0;
     if (!RequestCompile(builder, slot)) return 0;
   }
-  return slot->osr_capable ? slot->function : 0;
+  return segment < slot->entries.size() && slot->entries[segment] ? slot->function : 0;
 }
 
 uint32_t JitSegmentOfBlock(HIRBuilder* builder, const Block* target) {

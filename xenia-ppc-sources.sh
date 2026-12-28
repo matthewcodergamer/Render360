@@ -31,6 +31,7 @@ r360_for_each_source() {
       "src/xenia/cpu/hir/value.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/hir/value.cc" ;;
       "src/xenia/cpu/ppc/ppc_scanner.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/ppc/ppc_scanner.cc" ;;
       "src/xenia/cpu/ppc/ppc_translator.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/ppc/ppc_translator.cc" ;;
+      "src/xenia/cpu/ppc/ppc_emit_alu.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/cpu/ppc/ppc_emit_alu.cc" ;;
       "src/xenia/gpu/draw_util.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/gpu/draw_util.cc" ;;
       "src/xenia/gpu/shader_translator.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/gpu/shader_translator.cc" ;;
       "src/xenia/gpu/shader_interpreter.cc") "$queue_cpp" "$rel" "$OVERLAY/xenia/gpu/shader_interpreter.cc" ;;

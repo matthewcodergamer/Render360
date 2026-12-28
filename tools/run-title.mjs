@@ -17,6 +17,7 @@
 // Nothing here uploads or copies game data anywhere; files are read in place.
 
 import fs from 'node:fs';
+import inspector from 'node:inspector';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -66,6 +67,16 @@ function parseArgs(argv){
     // --stick FROM:TO:X:Y holds gamepad 0's left stick at X,Y (-1..1) between FROM and TO million instructions.
     else if(a==='--stick'){const [from,to,x,y]=String(argv[++i]).split(':');(args.stick??=[]).push({from:Number(from),to:Number(to),x:Number(x),y:Number(y)});}
     else if(a==='--press'){const [from,to,buttons]=String(argv[++i]).split(':');(args.press??=[]).push({from:Number(from),to:Number(to),buttons:Number(buttons)&0xFFFF});}
+    // --cpu-profile FROM:TO:FILE writes a V8 CPU profile of that range (million instructions).
+    else if(a==='--cpu-profile'){const [from,to,...file]=String(argv[++i]).split(':');args.cpuProfile={from:Number(from),to:Number(to),file:file.join(':')};}
+    // --guest-profile FROM:TO samples which guest thread and code runs at each host slice (use with --slice-ms 2).
+    else if(a==='--guest-profile'){const [from,to]=String(argv[++i]).split(':').map(Number);args.guestProfile={from,to,samples:new Map()};}
+    // --spin-yield 0 ignores the guest's db16cyc spin hints (for comparing runs).
+    else if(a==='--spin-yield')args.spinYield=Number(argv[++i])>>>0;
+    // --bench N prints speed and frame rate every N million instructions.
+    else if(a==='--bench')args.bench=Number(argv[++i])>>>0;
+    // --frame-warmup N draws with the software renderer only for the N million instructions before each --frame-at.
+    else if(a==='--frame-warmup')args.frameWarmup=Number(argv[++i])>>>0;
     else if(a==='--slice-ms')args.sliceMs=Number(argv[++i])>>>0;
     else if(a==='--watch')args.watch=Number(argv[++i])>>>0;
     else if(a==='--dump-guest'){const [addr,len,file]=String(argv[++i]).split(':');(args.dumps??=[]).push({address:Number(addr)>>>0,length:Number(len)>>>0,file});}
@@ -132,6 +143,39 @@ function slicePressAndFrames(x){
   }
   const m=x.r360_hir_total_instructions_millions?.()>>>0;
   sliceGpuCapture(x,m);
+  if(runArgs.cpuProfile){
+    const p=runArgs.cpuProfile;
+    if(!p.session&&m>=p.from){
+      p.session=new inspector.Session();p.session.connect();
+      p.session.post('Profiler.enable');p.session.post('Profiler.setSamplingInterval',{interval:500});p.session.post('Profiler.start');
+      process.stderr.write(`cpu profile started at ${m}M\n`);
+    }else if(p.session&&!p.done&&m>=p.to){
+      p.done=true;p.session.post('Profiler.stop',(error,result)=>{if(!error)fs.writeFileSync(p.file,JSON.stringify(result.profile));});
+      process.stderr.write(`cpu profile written at ${m}M\n`);
+    }
+  }
+  if(runArgs.guestProfile){
+    const p=runArgs.guestProfile;
+    if(m>=p.from&&m<p.to){const key=`${hex(x.r360_guest_thread_current?.())} at ${hex(x.r360_hir_last_source?.())}`;p.samples.set(key,(p.samples.get(key)||0)+1);}
+    else if(m>=p.to&&!p.done){
+      p.done=true;const rows=[...p.samples].sort((a,b)=>b[1]-a[1]),total=rows.reduce((n,r)=>n+r[1],0),threads=new Map();
+      for(const [k,n] of rows){const t=k.slice(0,10);threads.set(t,(threads.get(t)||0)+n);}
+      for(let i=0,n=x.r360_fiber_count?.()>>>0;i<n;i++)process.stderr.write(`  fiber ${i} thread ${hex(x.r360_fiber_thread(i))} state ${x.r360_fiber_state(i)} ${x.r360_fiber_instructions_millions(i)}M instructions, ${x.r360_fiber_resumes(i)} resumes, left: blocked ${x.r360_fiber_leave(i,3)} yield ${x.r360_fiber_leave(i,4)} preempt ${x.r360_fiber_leave(i,5)} host ${x.r360_fiber_leave(i,6)}, last kernel call ${hex(x.r360_fiber_leave(i,1))}\n`);
+      process.stderr.write(`guest profile ${p.from}-${p.to}M, ${total} samples\n${[...threads].map(([t,n])=>`  thread ${t} ${(n/total*100).toFixed(1)}%`).join('\n')}\n${rows.slice(0,24).map(([k,n])=>`  ${(n/total*100).toFixed(1)}% ${k}`).join('\n')}\n`);
+    }
+  }
+  if(runArgs.bench){
+    const b=(runArgs.benchState??={m,t:performance.now(),swaps:x.r360_title_gpu_vd_swap_calls?.()>>>0,calls:x.r360_hir_cache_hits?.()>>>0});
+    if(m-b.m>=runArgs.bench){
+      const t=performance.now(),swaps=x.r360_title_gpu_vd_swap_calls?.()>>>0,calls=x.r360_hir_cache_hits?.()>>>0,s=(t-b.t)/1000;
+      process.stderr.write(`bench ${m}M: ${Math.round((m-b.m)/s)} MIPS, ${((swaps-b.swaps)/s).toFixed(1)} frames/s, ${((m-b.m)/Math.max(1,swaps-b.swaps)).toFixed(1)}M instructions/frame, ${((calls-b.calls)/s/1e6).toFixed(2)}M calls/s\n`);
+      Object.assign(b,{m,t,swaps,calls});
+    }
+  }
+  if(runArgs.frameWarmup!==undefined&&runArgs.frameAt){
+    const on=runArgs.frameAt.at.some(at=>m>=at-runArgs.frameWarmup&&m<at)?1:0;
+    if(on!==runArgs.warm){runArgs.warm=on;x.r360_xenos_soft_set_rasterize?.(on);}
+  }
   if(runArgs.press||runArgs.stick){
     let buttons=0,lx=0,ly=0;
     for(const p of runArgs.press||[])if(m>=p.from&&m<p.to)buttons|=p.buttons;
@@ -275,6 +319,7 @@ async function main(){
   // Per-call/per-function stderr tracing is off by default for speed.
   bootstrap.exports.r360_trace_set_verbose?.(args.traceCalls?1:0);
   if(args.watch)bootstrap.exports.r360_debug_watch?.(args.watch);
+  if(args.spinYield!==undefined)bootstrap.exports.r360_fiber_set_spin_yield?.(args.spinYield);
   if(args.detEvery)bootstrap.exports.r360_kernel_determinism_every?.(args.detEvery);
   // Guest time from executed instructions (ps per HIR instruction): replayable runs.
   if(args.deterministicPs)bootstrap.exports.r360_set_deterministic_clock?.(args.deterministicPs);
@@ -303,7 +348,7 @@ async function main(){
   let error=null,result=null;
   try{
     result=await runWithGuestVfsRetries(
-      ()=>handoffDefaultXex({core,bootstrap,defaultXex:title.defaultXex,encryptedSecurityKey,scanEntryFunction:true,prepareMainThreadContext:true,guestSliceMs:args.sliceMs||((args.renderFrom!==undefined||args.progress||args.frameAt||args.gpuCapture||args.press||args.stick||args.dialogButton!==undefined)?200:0),onGuestSlice:(args.sliceMs||args.renderFrom!==undefined||args.progress||args.dumpShaders||args.xenosTraceFrom!==undefined||args.frameAt||args.gpuCapture||args.press||args.stick||args.dialogButton!==undefined)?(s=>{const x=bootstrap.exports;slicePressAndFrames(x);if(args.dumpShaders)dumpCurrentShaders(x,args.dumpShaders);if(args.xenosTraceFrom!==undefined&&!globalThis.__r360XenosTrace&&(x.r360_hir_total_instructions_millions?.()>>>0)>=args.xenosTraceFrom){globalThis.__r360XenosTrace=1;x.r360_xenos_trace_ibs?.(1);}if(args.progress){const now=Date.now();if(!globalThis.__r360LastProgress||now-globalThis.__r360LastProgress>5000){globalThis.__r360LastProgress=now;const g=n=>typeof x[n]==='function'?(x[n]()>>>0):0;globalThis.__r360Threads=Array.from({length:g('r360_fiber_count')},(_,k)=>{const t=x.r360_fiber_thread(k)>>>0,w=f=>(x.r360_kernel_thread_wait?.(t,f)??0)>>>0,id=w(0);return {fiber:k,thread:hex(t),state:['new','running','ready','blocked','done'][x.r360_fiber_state(k)>>>0]??'?',resumes:x.r360_fiber_resumes?.(k)>>>0,left:['-','blocked','yield','preempt','host'][x.r360_fiber_leave?.(k,0)>>>0],leaves:[3,4,5,6].map(f=>x.r360_fiber_leave?.(k,f)>>>0).join('/'),leftAfter:(c=>c?kernelExportName(c>>>16,c&0xFFFF):'-')(x.r360_fiber_leave?.(k,1)>>>0),minstr:x.r360_fiber_instructions_millions?.(k)>>>0,wait:id?kernelExportName(id>>>16,id&0xFFFF):null,object:id?hex(w(1)):null,handle:id?hex(w(2)):null,objectType:id?w(3):null,reason:id?w(4):null,callerLr:id?hex(w(5)):null,retries:id?w(6):null,...(()=>{const q=f=>(x.r360_kernel_thread_poll?.(t,f)??0)>>>0,pid=q(0);return pid?{poll:kernelExportName(pid>>>16,pid&0xFFFF),pollObject:hex(q(1)),pollHandle:hex(q(2)),pollType:q(3),pollTimeout:hex(q(4)),pollLr:hex(q(5)),polls:q(6)}:{};})()};});process.stdout.write(`progress ${g('r360_hir_total_instructions_millions')}M instr · ${g('r360_kernel_import_calls')} kernel calls · ${g('r360_title_gpu_vd_swap_calls')} frames · ${g('r360_xenos_soft_draws')} drawn · ${g('r360_xenos_soft_pixels')} px · ${g('r360_fiber_count')} fibers · ${g('r360_fiber_switches')} switches · ${g('r360_fiber_preemptions')} preemptions · ${g('r360_kernel_audio_callbacks')} audio callbacks · jit ${globalThis.__r360Jit?(()=>{const t=globalThis.__r360Jit.telemetry();return `${t.functions}fn/${t.rejected}rej/${Math.round(t.calls/1000)}kcalls`;})():'off'} · resolve ${g('r360_xenos_soft_resolves')}/${g('r360_xenos_soft_resolve_kpixels')}kpx clear ${g('r360_xenos_soft_clear_ksamples')}ks info 0x${g('r360_xenos_soft_last_resolve_info').toString(16)} · cp ${g('r360_xenos_status').toString(16)} stalled ${g('r360_title_gpu_stalled')} ready ${g('r360_xenos_stall_ready')} pumps ${g('r360_title_gpu_pumps')}/${g('r360_title_gpu_status')} waits ${g('r360_xenos_waits')} stall ${[0,1,2,3,4].map(i=>hex(x.r360_xenos_stall_wait?.(i)??0)).join(',')} wptr ${g('r360_title_gpu_write_pointer')} lastop 0x${g('r360_xenos_last_opcode').toString(16)} · pcs ${Array.from({length:g('r360_fiber_count')},(_,k)=>hex(x.r360_fiber_leave?.(k,7))).join(',')}\n`);}}if(args.renderFrom!==undefined&&(x.r360_hir_total_instructions_millions?.()>>>0)>=args.renderFrom)x.r360_xenos_soft_set_rasterize?.(1);if(args.sliceMs&&(s.slices<5||s.slices%50===0))process.stderr.write(`slice ${s.slices}: ${x.r360_title_gpu_vd_swap_calls?.()>>>0} frames\n`);}):null}),
+      ()=>handoffDefaultXex({core,bootstrap,defaultXex:title.defaultXex,encryptedSecurityKey,scanEntryFunction:true,prepareMainThreadContext:true,guestSliceMs:args.sliceMs||((args.renderFrom!==undefined||args.progress||args.frameAt||args.gpuCapture||args.press||args.stick||args.bench||args.cpuProfile||args.guestProfile||args.dialogButton!==undefined)?200:0),onGuestSlice:(args.sliceMs||args.renderFrom!==undefined||args.progress||args.dumpShaders||args.xenosTraceFrom!==undefined||args.frameAt||args.gpuCapture||args.press||args.stick||args.bench||args.cpuProfile||args.guestProfile||args.dialogButton!==undefined)?(s=>{const x=bootstrap.exports;slicePressAndFrames(x);if(args.dumpShaders)dumpCurrentShaders(x,args.dumpShaders);if(args.xenosTraceFrom!==undefined&&!globalThis.__r360XenosTrace&&(x.r360_hir_total_instructions_millions?.()>>>0)>=args.xenosTraceFrom){globalThis.__r360XenosTrace=1;x.r360_xenos_trace_ibs?.(1);}if(args.progress){const now=Date.now();if(!globalThis.__r360LastProgress||now-globalThis.__r360LastProgress>5000){globalThis.__r360LastProgress=now;const g=n=>typeof x[n]==='function'?(x[n]()>>>0):0;globalThis.__r360Threads=Array.from({length:g('r360_fiber_count')},(_,k)=>{const t=x.r360_fiber_thread(k)>>>0,w=f=>(x.r360_kernel_thread_wait?.(t,f)??0)>>>0,id=w(0);return {fiber:k,thread:hex(t),state:['new','running','ready','blocked','done'][x.r360_fiber_state(k)>>>0]??'?',resumes:x.r360_fiber_resumes?.(k)>>>0,left:['-','blocked','yield','preempt','host'][x.r360_fiber_leave?.(k,0)>>>0],leaves:[3,4,5,6].map(f=>x.r360_fiber_leave?.(k,f)>>>0).join('/'),leftAfter:(c=>c?kernelExportName(c>>>16,c&0xFFFF):'-')(x.r360_fiber_leave?.(k,1)>>>0),minstr:x.r360_fiber_instructions_millions?.(k)>>>0,wait:id?kernelExportName(id>>>16,id&0xFFFF):null,object:id?hex(w(1)):null,handle:id?hex(w(2)):null,objectType:id?w(3):null,reason:id?w(4):null,callerLr:id?hex(w(5)):null,retries:id?w(6):null,...(()=>{const q=f=>(x.r360_kernel_thread_poll?.(t,f)??0)>>>0,pid=q(0);return pid?{poll:kernelExportName(pid>>>16,pid&0xFFFF),pollObject:hex(q(1)),pollHandle:hex(q(2)),pollType:q(3),pollTimeout:hex(q(4)),pollLr:hex(q(5)),polls:q(6)}:{};})()};});process.stdout.write(`progress ${g('r360_hir_total_instructions_millions')}M instr · ${g('r360_kernel_import_calls')} kernel calls · ${g('r360_title_gpu_vd_swap_calls')} frames · ${g('r360_xenos_soft_draws')} drawn · ${g('r360_xenos_soft_pixels')} px · ${g('r360_fiber_count')} fibers · ${g('r360_fiber_switches')} switches · ${g('r360_fiber_preemptions')} preemptions · ${g('r360_kernel_audio_callbacks')} audio callbacks · jit ${globalThis.__r360Jit?(()=>{const t=globalThis.__r360Jit.telemetry();return `${t.functions}fn/${t.rejected}rej/${Math.round(t.calls/1000)}kcalls`;})():'off'} · resolve ${g('r360_xenos_soft_resolves')}/${g('r360_xenos_soft_resolve_kpixels')}kpx clear ${g('r360_xenos_soft_clear_ksamples')}ks info 0x${g('r360_xenos_soft_last_resolve_info').toString(16)} · cp ${g('r360_xenos_status').toString(16)} stalled ${g('r360_title_gpu_stalled')} ready ${g('r360_xenos_stall_ready')} pumps ${g('r360_title_gpu_pumps')}/${g('r360_title_gpu_status')} waits ${g('r360_xenos_waits')} stall ${[0,1,2,3,4].map(i=>hex(x.r360_xenos_stall_wait?.(i)??0)).join(',')} wptr ${g('r360_title_gpu_write_pointer')} lastop 0x${g('r360_xenos_last_opcode').toString(16)} · pcs ${Array.from({length:g('r360_fiber_count')},(_,k)=>hex(x.r360_fiber_leave?.(k,7))).join(',')}\n`);}}if(args.renderFrom!==undefined&&(x.r360_hir_total_instructions_millions?.()>>>0)>=args.renderFrom)x.r360_xenos_soft_set_rasterize?.(1);if(args.sliceMs&&(s.slices<5||s.slices%50===0))process.stderr.write(`slice ${s.slices}: ${x.r360_title_gpu_vd_swap_calls?.()>>>0} frames\n`);}):null}),
       {bootstrap,fetchPending:async()=>false},
     );
   }catch(caught){if(process.env.R360_TRAP_STACK)console.error(caught?.stack);error=wrapCoreTrap(caught,bootstrap,{context:"run-title"});}

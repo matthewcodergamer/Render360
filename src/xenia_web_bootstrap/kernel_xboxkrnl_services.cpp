@@ -32,6 +32,7 @@ extern "C" __attribute__((weak)) uint64_t r360_guest_clock_ns() {
 extern "C" __attribute__((weak)) uint32_t r360_guest_clock_deterministic() { return 0; }
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +53,7 @@ extern "C" __attribute__((weak)) uint32_t r360_guest_clock_deterministic() { ret
 namespace render360::xenia_web {
 __attribute__((weak)) bool GuestFiberYield(bool) { return false; }
 __attribute__((weak)) void GuestFiberNoteProgress() {}
+__attribute__((weak)) uint64_t GuestFiberYieldBackoffNs() { return 0; }
 __attribute__((weak)) bool GuestFibersActive() { return false; }
 __attribute__((weak)) bool GuestInterruptActive() { return false; }
 __attribute__((weak)) void GuestFiberHostYieldIfDue() {}
@@ -325,6 +327,8 @@ uint32_t g_graphics_interrupt_user_data = 0;
 uint32_t g_interrupt_thread = 0;
 uint64_t g_last_vblank_ms = 0;
 uint32_t g_interrupt_poll = 0;
+bool g_lock_waiters = false;  // a thread waits for a guest lock (WouldBlock reason 3)
+uint64_t g_last_retry_ms = 0;
 uint32_t g_vblank_interrupts = 0;
 uint32_t g_cp_interrupts = 0;
 
@@ -3436,12 +3440,19 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       // for the interval: the fiber sleeps until its guest-clock deadline.
       uint64_t interval = 0;
       if (!Rd64(r5, &interval)) return Invalid();
-      GuestFiberNoteProgress();
       if (GuestFibersActive() && !GuestInterruptActive()) {
-        const uint64_t deadline = TimeoutDeadlineNs(interval);
-        if (deadline <= r360_guest_clock_ns()) {
-          GuestFiberYield(false);
-          return X_STATUS_SUCCESS;
+        uint64_t deadline = TimeoutDeadlineNs(interval);
+        const uint64_t now = r360_guest_clock_ns();
+        if (deadline <= now) {
+          // Sleep(0). A thread that does nothing else is a timer or polling
+          // loop with a hardware thread to itself on the console; here it
+          // rests a little longer each time so the others can work.
+          const uint64_t rest = GuestFiberYieldBackoffNs();
+          if (!rest) {
+            GuestFiberYield(false);
+            return X_STATUS_SUCCESS;
+          }
+          deadline = now + rest;
         }
         while (r360_guest_clock_ns() < deadline) {
           if (GuestFiberSleepUntil(deadline)) continue;
@@ -3454,7 +3465,6 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
       return X_STATUS_SUCCESS;
     }
     case kx::NtYieldExecution:
-      GuestFiberNoteProgress();
       GuestFiberYield(false);
       return X_STATUS_SUCCESS;
 
@@ -5720,6 +5730,31 @@ uint32_t DispatchXam(uint32_t ordinal, const uint32_t* a) {
 
 }  // namespace
 
+// A completed kernel call makes blocked guest threads retry their waits. Calls
+// that cannot end any wait are left out: two of Banjo-Tooie's audio threads
+// make millions of them, and each one used to resume every blocked thread.
+bool MayUnblockThreads(uint32_t module, uint32_t ordinal) {
+  if (module != kModuleXboxkrnl) return true;
+  switch (ordinal) {
+    case kx::KeQueryPerformanceFrequency: case kx::KeQueryInterruptTime:
+    case kx::KeQuerySystemTime: case kx::KeTlsAlloc: case kx::KeTlsFree:
+    case kx::KeTlsGetValue: case kx::KeTlsSetValue: case kx::KeGetCurrentProcessType:
+    case kx::KfAcquireSpinLock: case kx::KeAcquireSpinLockAtRaisedIrql:
+    case kx::KfRaiseIrql: case kx::KfLowerIrql: case kx::KeRaiseIrqlToDpcLevel:
+    case kx::RtlEnterCriticalSection: case kx::KeDelayExecutionThread:
+    case kx::NtYieldExecution: case kx::MmQueryAddressProtect:
+    case kx::MmGetPhysicalAddress: case kx::KeEnterCriticalRegion:
+    case kx::KeLeaveCriticalRegion:
+      return false;
+    // A lock release matters only to a thread that found the lock taken.
+    case kx::RtlLeaveCriticalSection: case kx::KfReleaseSpinLock:
+    case kx::KeReleaseSpinLockFromRaisedIrql:
+      return std::exchange(g_lock_waiters, false);
+    default:
+      return true;
+  }
+}
+
 uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
                                        const uint32_t args[8],
                                        uint32_t* result) {
@@ -5743,6 +5778,7 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
     // A wait on an object another guest thread must signal (or a lock it
     // holds): run that thread, then retry this call. Blocked paths have no
     // side effects, so the retry sees the same arguments and fresh state.
+    if (g_status == kKernelServiceWouldBlock && g_wait.reason == 3) g_lock_waiters = true;
     if (g_status == kKernelServiceWouldBlock && g_wait.reason >= 1 &&
         g_wait.reason <= 3 && GuestFibersActive()) {
       ThreadWait& record = g_thread_waits[r360_guest_thread_current()];
@@ -5778,7 +5814,7 @@ uint32_t DispatchExtendedKernelService(uint32_t module, uint32_t ordinal,
       }
     }
     if (g_status == kKernelServiceSuccess) {
-      GuestFiberNoteProgress();
+      if (MayUnblockThreads(module, ordinal)) GuestFiberNoteProgress();
       if (!g_thread_waits.empty()) g_thread_waits.erase(r360_guest_thread_current());
     }
     *result = value;
@@ -5840,6 +5876,15 @@ void PumpAudioClients() {
   g_caller_r1 = caller_r1;
 }
 
+// Guest-clock time at which this file next has something to deliver (the
+// next vblank): a spinning guest waits no longer than this in one step.
+uint64_t GuestNextInterruptNs() {
+  return g_graphics_interrupt_callback ? (g_last_vblank_ms + 16u) * 1000000ull : UINT64_MAX;
+}
+uint32_t GuestInterruptPollAddress() {
+  return uint32_t(reinterpret_cast<uintptr_t>(&g_interrupt_poll));
+}
+
 void MaybeDeliverGuestInterrupts() {
   if ((++g_interrupt_poll & 63u) != 0) return;
   DeliverGuestInterruptsNow();
@@ -5897,6 +5942,11 @@ void DeliverGuestInterruptsNow() {
   if (!GuestFibersActive() || GuestInterruptActive()) return;
   GuestFiberHostYieldIfDue();
   PumpAudioClients();
+  // Waits that end by time alone (timer objects) are retried now and then.
+  if (const uint64_t ms = MonotonicMillis(); ms - g_last_retry_ms >= 2u) {
+    g_last_retry_ms = ms;
+    GuestFiberNoteProgress();
+  }
   if (!g_graphics_interrupt_callback) return;
   TitleGpuPump();
   uint32_t cpu_mask = 0;

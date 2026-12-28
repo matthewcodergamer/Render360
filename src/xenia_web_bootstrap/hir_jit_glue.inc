@@ -143,6 +143,20 @@ void JitProfileInterpreted(xe::cpu::hir::HIRBuilder* builder, uint32_t reason, u
   ++e.runs;
 }
 
+// An interior entry the function's compiled code has (g_candidate_slot).
+void JitRun(uint32_t function, uint32_t entry, xe::Memory* memory,
+            xe::cpu::ppc::PPCContext& context, HIRCorrectnessResult* result);
+bool JitTryInterior(xe::cpu::hir::HIRBuilder* builder, uint32_t entry, xe::Memory* memory,
+                    xe::cpu::ppc::PPCContext& context, HIRCorrectnessResult* result) {
+  const JitSlot* slot = JitCandidateSlot(builder);
+  const uint32_t segment = slot ? JitInteriorSegment(*slot, entry) : 0u;
+  if (!segment) return false;
+  const uint32_t function = slot->function;
+  JitSetCandidate(nullptr, nullptr);
+  JitRun(function, segment, memory, context, result);
+  return true;
+}
+
 // Runs the compiled `function` from dispatcher segment `entry` and maps its
 // status to an executor result.
 void JitRun(uint32_t function, uint32_t entry, xe::Memory* memory,
@@ -171,10 +185,10 @@ uint64_t g_jit_osr_entries = 0;
 bool JitTryOsr(xe::cpu::hir::HIRBuilder* builder, JitSlot* slot,
                const xe::cpu::hir::Block* block, bool hot, xe::Memory* memory,
                xe::cpu::ppc::PPCContext& context, HIRCorrectnessResult* result) {
-  const uint32_t function = JitOsrFunction(builder, slot, hot);
-  if (!function) return false;
   const uint32_t segment = JitSegmentOfBlock(builder, block);
   if (segment == 0xFFFFFFFFu) return false;
+  const uint32_t function = JitOsrFunction(builder, slot, hot, segment);
+  if (!function) return false;
   ++g_jit_osr_entries;
   JitRun(function, segment, memory, context, result);
   if (!result->supported) {

@@ -877,8 +877,18 @@ __attribute__((noinline)) bool TranslateNestedGuestAddressFull(
       g_missing_interior_entries.count((owner_key << 0) ^ (uint64_t(interior_entry) * 0x9E3779B97F4A7C15ull));
   // The PPC scan only feeds a new translation: a cached one runs as is (its
   // key does not depend on the scan).
-  CachedTranslation* const cached_owner =
-      known_missing ? nullptr : LookupTranslation(owner_key, interior_entry != 0);
+  CachedTranslation* cached_owner = nullptr;
+  if (!known_missing) {
+    // Compiled code with an entry at this address needs no builder.
+    if (interior_entry) {
+      cached_owner = LookupTranslation(owner_key);
+      if (cached_owner && !cached_owner->builder &&
+          !JitInteriorSegment(cached_owner->jit, interior_entry)) {
+        cached_owner = nullptr;
+      }
+    }
+    if (!cached_owner) cached_owner = LookupTranslation(owner_key, interior_entry != 0);
+  }
   if (!cached_owner && !known_missing) {
     if (!page_code() || !set_scan_end()) return false;
     xe::cpu::ppc::PPCScanner scanner(frontend);

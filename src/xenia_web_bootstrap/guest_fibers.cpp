@@ -59,6 +59,7 @@ uint32_t r360_kernel_import_last_ordinal();
 }
 
 namespace render360::xenia_web {
+uint64_t GuestNextInterruptNs();  // kernel_xboxkrnl_services.cpp
 namespace {
 
 // Xenia Processor::Execute's return sentinel: a guest thread's entry function
@@ -100,6 +101,9 @@ struct Fiber {
   // Guest-clock deadline (GuestClockNanoseconds) of a timed wait or sleep;
   // 0 = none. A blocked fiber is runnable again once it passes.
   uint64_t wake_ns = 0;
+  // Sleep(0) calls in a row with little work between them.
+  uint32_t yield_streak = 0;
+  uint64_t yield_mark = 0;
 };
 
 std::vector<Fiber> g_fibers;  // [0] = the title's primary thread
@@ -117,6 +121,9 @@ bool g_in_interrupt = false;
 uint64_t g_host_slice_deadline_ms = 0;  // 0 = no browser time slicing
 bool g_host_yield = false;
 uint32_t g_host_yields = 0;
+uint32_t g_host_idle_us = 0;
+// db16cyc spin hints (guest_fibers.h).
+uint32_t g_spin_hint = 0, g_spin_yield = 1, g_spin_streak = 0, g_spin_yields = 0;
 // The running guest thread left because it needs file bytes the host reads
 // asynchronously (GuestFiberHostIoWait); g_host_io_ready is the host's answer.
 bool g_host_io_enabled = false;
@@ -500,6 +507,19 @@ bool GuestFibersActive() { return g_enabled; }
 
 void GuestFiberNoteProgress() { ++g_progress; }
 
+uint64_t GuestFiberYieldBackoffNs() {
+  if (!g_enabled || g_in_interrupt || !g_spin_yield || g_current >= g_fibers.size()) return 0;
+  constexpr uint64_t kLittleWork = 20000;  // instructions
+  constexpr uint32_t kPlainYields = 8;
+  Fiber& fiber = g_fibers[g_current];
+  const uint64_t run = fiber.instructions + HIRTotalInstructions() - g_run_start;
+  fiber.yield_streak = run - fiber.yield_mark < kLittleWork ? fiber.yield_streak + 1u : 0u;
+  fiber.yield_mark = run;
+  if (fiber.yield_streak < kPlainYields) return 0;
+  const uint32_t doublings = fiber.yield_streak - kPlainYields;
+  return doublings >= 4u ? 1000000ull : 62500ull << doublings;
+}
+
 uintptr_t GuestFiberStackLow() {
 #if defined(__wasm__)
   return g_stack_low ? g_stack_low : reinterpret_cast<uintptr_t>(&__stack_low);
@@ -631,6 +651,31 @@ bool GuestFiberIdle(uint64_t deadline_ns) {
 // checked here because a stuck guest may never return to the host to turn it on.
 uint64_t g_trace_from_instructions = 0;
 
+constexpr uint32_t kSpinPollsBeforeIdle = 4;
+constexpr uint64_t kMaxSpinIdleNs = 1000000ull;
+void GuestSpinHint() { g_spin_hint = 1; }
+uint32_t GuestSpinHintFlagAddress() { return uint32_t(reinterpret_cast<uintptr_t>(&g_spin_hint)); }
+
+// Leaves to the browser driver for `ns` of host time when the run is sliced
+// and the guest clock is the host's: true when unwinding (resumes in
+// GuestFiberHostYieldIfDue).
+bool HostWaitsForGuest(uint64_t ns) {
+#if defined(R360_FIBER_SWITCHING) && !defined(R360_NATIVE)
+  if (!g_host_slice_deadline_ms || GuestClockIsDeterministic() ||
+      !EnsureFiberMemory(g_fibers[g_current], false)) {
+    return false;
+  }
+  g_host_yield = true;
+  g_host_idle_us = uint32_t(ns / 1000u);
+  ++g_host_yields;
+  SwitchTo(g_current, kFiberReady, 4u);
+  return true;
+#else
+  (void)ns;
+  return false;
+#endif
+}
+
 void GuestFiberHostYieldIfDue() {
   if (g_trace_from_instructions && HIRTotalInstructions() >= g_trace_from_instructions) {
     g_trace_from_instructions = 0;
@@ -659,6 +704,42 @@ void GuestFiberHostYieldIfDue() {
 #endif
       return;
     }
+  }
+  if (g_spin_hint) {
+    g_spin_hint = 0;
+    if (g_spin_yield && g_enabled && !g_in_interrupt && g_current < g_fibers.size()) {
+      uint32_t target = 0;
+      if (g_fibers.size() > 1 && PickTarget(g_current, &target) &&
+          EnsureFiberMemory(g_fibers[g_current], false) &&
+          EnsureFiberMemory(g_fibers[target], target != 0)) {
+        g_spin_streak = 0;
+        ++g_spin_yields;
+        SwitchTo(target, kFiberReady, 2u);
+#if defined(R360_NATIVE)
+        GuestFiberHostYieldIfDue();  // resumed
+#endif
+        return;
+      }
+      // Every other thread is blocked. The first few times just poll (the GPU
+      // makes progress at polls), then let time pass up to the next event.
+      if (++g_spin_streak > kSpinPollsBeforeIdle) {
+        const uint64_t now = GuestClockNanoseconds();
+        uint64_t until = now + kMaxSpinIdleNs;
+        const uint64_t interrupt = GuestNextInterruptNs();
+        if (interrupt < until) until = interrupt;
+        for (const auto& fiber : g_fibers) {
+          if (fiber.state == kFiberBlocked && fiber.wake_ns && fiber.wake_ns < until) until = fiber.wake_ns;
+        }
+        if (until > now) {
+          g_idle_ns += until - now;
+          // In the page, the wait is the page's: it can paint, or rest.
+          if (!HostWaitsForGuest(until - now)) GuestClockIdleUntil(until);
+          else return;
+        }
+      }
+    }
+  } else {
+    g_spin_streak = 0;
   }
   R360_VERBOSE_TRACE("R360_HOST_YIELD_CHECK fiber=%u interrupt=%u deadline=%llu now=%llu\n",
                      g_current, g_in_interrupt ? 1u : 0u,
@@ -756,6 +837,8 @@ uint32_t r360_fiber_reset(uint32_t enable) {
   rx::g_host_slice_deadline_ms = 0;
   rx::g_host_yield = false;
   rx::g_host_yields = 0;
+  rx::g_host_idle_us = 0;
+  rx::g_spin_hint = rx::g_spin_streak = rx::g_spin_yields = 0;
   rx::g_host_io_enabled = false;
   rx::g_host_io_pending = false;
   rx::g_host_io_ready = false;
@@ -797,6 +880,19 @@ uint32_t r360_fiber_take_host_yield() {
   return yielded ? 1u : 0u;
 }
 uint32_t r360_fiber_host_yields() { return rx::g_host_yields; }
+// Microseconds the guest has nothing to do for (consumed by this call; 0: it
+// left only because its time slice was over).
+__attribute__((used, export_name("r360_fiber_take_idle_us")))
+uint32_t r360_fiber_take_idle_us() {
+  const uint32_t us = rx::g_host_idle_us;
+  rx::g_host_idle_us = 0;
+  return us;
+}
+// Honour db16cyc spin hints (default 1; 0 for comparing runs).
+__attribute__((used, export_name("r360_fiber_set_spin_yield")))
+uint32_t r360_fiber_set_spin_yield(uint32_t on) { return rx::g_spin_yield = on != 0; }
+__attribute__((used, export_name("r360_fiber_spin_yields")))
+uint32_t r360_fiber_spin_yields() { return rx::g_spin_yields; }
 // The driver can read files for the guest asynchronously (GuestFiberHostIoWait).
 uint32_t r360_fiber_set_host_io(uint32_t enable) {
   rx::g_host_io_enabled = enable != 0;

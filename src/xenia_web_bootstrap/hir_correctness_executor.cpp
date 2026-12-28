@@ -22,6 +22,7 @@
 #include "xenia/cpu/hir/value.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/memory.h"
+#include "guest_fibers.h"
 #include "hir_vector_semantics.h"
 #include "sparse_guest_memory.h"
 #include "title_gpu_runtime.h"
@@ -1673,6 +1674,10 @@ HIRCorrectnessResult ExecuteBuilder(xe::cpu::hir::HIRBuilder* builder,
           // guest state to mutate. Treat the four Xenia-defined cache-control
           // kinds as semantic no-ops instead of converting a cache hint into a
           // false guest-memory dependency. Unknown flags remain fail-closed.
+          if (instr->flags == kSpinHintCacheControl) {
+            GuestSpinHint();
+            break;
+          }
           switch (static_cast<xe::cpu::hir::CacheControlType>(instr->flags)) {
             case xe::cpu::hir::CACHE_CONTROL_TYPE_DATA_TOUCH:
             case xe::cpu::hir::CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE:
@@ -2115,6 +2120,7 @@ uint64_t GuestClockNanoseconds() {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
+bool GuestClockIsDeterministic() { return g_clock_ps_per_instruction != 0; }
 // The guest CPU idles until `deadline_ns`: the deterministic clock skips
 // ahead; the host clock is waited out.
 bool GuestClockIdleUntil(uint64_t deadline_ns) {

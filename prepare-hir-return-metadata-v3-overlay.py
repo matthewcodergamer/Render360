@@ -256,7 +256,7 @@ context_new = '''    for (size_t i = 0; i < g_initial_gprs.size(); ++i) {
       local_context.r[i] = g_initial_gprs[i];
     }
     local_context.lr = g_initial_lr;
-    std::fprintf(stderr,
+    R360_VERBOSE_TRACE(
                  "R360_INITIAL_SPECIALS lr=0x%08X\\n",
                  static_cast<uint32_t>(local_context.lr));
 
@@ -271,7 +271,7 @@ context_new = '''    for (size_t i = 0; i < g_initial_gprs.size(); ++i) {
       g_expected_guest_returns[0] = g_initial_lr;
       g_expected_guest_return_valid[0] = true;
       g_guest_tail_terminal[0] = false;
-      std::fprintf(stderr,
+      R360_VERBOSE_TRACE(
                    "R360_GUEST_RETURN_SEED depth=1 return=0x%08X\\n",
                    static_cast<uint32_t>(g_initial_lr));
     }

@@ -51,6 +51,16 @@ CPU
   the time slice ended at the same moment the thread was switched twice and the
   core crashed (`test-guest-fiber-spin-wait`).
 
+- Second pass, about 5 % on guest code: accesses at fixed distances from one
+  base register share one page lookup (`PlanWindows`), and values known to be
+  singles stay in f32 locals (`IsNarrow`).
+- In the page only, about 15 % more frames: five debug lines per timer
+  interrupt (500 a second) are off, draws read their index buffer in one go,
+  and the clock is read less often.
+- With a guest clock near the real speed (0.5 ns per instruction) Spiral
+  Mountain needs 55M instructions a frame, 35-43 frames per second here; in
+  Chromium on the same machine the page shows 20-30.
+
 WebGPU
 - Render targets are as tall as the EDRAM they have (1280x256 for a tile, was
   1280x2560); draws that use some of the bound targets keep them bound; clears
@@ -71,7 +81,7 @@ Controls
 
 Tests: `test-guest-jit-differential` (138 instructions), `test-webgpu-render-passes`,
 `test-title-audio`, `test-xma-decoder`, `test-game-input-browser`,
-`test-guest-fiber-spin-wait`.
+`test-guest-fiber-spin-wait`, `test-guest-jit-sequences`.
 The native app has the same renderer changes; they pass a compile check on
 Linux only.
 

@@ -124,7 +124,7 @@ outer_new = '''  const bool outermost = g_active_context == nullptr;\n  if (oute
 replace_once(outer_old, outer_new, 'outer execution reset')
 
 context_init_old = '''    for (size_t i = 0; i < g_initial_gprs.size(); ++i) {\n      local_context.r[i] = g_initial_gprs[i];\n    }\n    g_active_context = &local_context;\n'''
-context_init_new = '''    for (size_t i = 0; i < g_initial_gprs.size(); ++i) {\n      local_context.r[i] = g_initial_gprs[i];\n    }\n    g_r360_stack_trace.initial_r1 = local_context.r[1];\n    std::fprintf(stderr, "R360_STACK_INITIAL r1=0x%08X\\n",\n                 static_cast<uint32_t>(local_context.r[1]));\n    g_active_context = &local_context;\n'''
+context_init_new = '''    for (size_t i = 0; i < g_initial_gprs.size(); ++i) {\n      local_context.r[i] = g_initial_gprs[i];\n    }\n    g_r360_stack_trace.initial_r1 = local_context.r[1];\n    R360_VERBOSE_TRACE("R360_STACK_INITIAL r1=0x%08X\\n",\n                 static_cast<uint32_t>(local_context.r[1]));\n    g_active_context = &local_context;\n'''
 replace_once(context_init_old, context_init_new, 'initial r1 trace')
 
 # Make the next memory blocker self-contained: it now reports the live r1 and

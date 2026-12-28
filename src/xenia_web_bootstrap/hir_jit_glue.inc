@@ -8,6 +8,10 @@
 // ---------------------------------------------------------------------------
 extern "C" uint32_t r360_guest_thread_current();
 namespace render360::xenia_web {
+#if !defined(R360_NATIVE)
+uint32_t SparseGuestLoadBiasAddress();
+uint32_t SparseGuestStoreBiasAddress();
+#endif
 namespace {
 xe::Memory* g_jit_memory = nullptr;
 // Fault state of the running generated function, per guest thread: a guest
@@ -371,8 +375,31 @@ R360_JIT_HELPER(call_extern) uint32_t r360_jit_h_call_extern(uint32_t symbol, ui
 // The compiler's shared __savegprlr_N / __restgprlr_N (JitSharedGprHelper),
 // called around almost every guest function: rN..r31 and the LR word (r12
 // when saving) are contiguous, ending at r1 - 4.
+// Host address of a guest range inside one piece of plain memory (the tables
+// of the inline loads and stores), or null. The native app has no such tables.
+static inline uint8_t* r360_jit_fast_range(uint32_t address, uint32_t size, bool store) {
+#if defined(R360_NATIVE)
+  (void)address; (void)size; (void)store;
+  return nullptr;
+#else
+  const auto* bias = reinterpret_cast<const uint32_t*>(
+      uintptr_t(store ? rxj::SparseGuestStoreBiasAddress() : rxj::SparseGuestLoadBiasAddress()));
+  const uint32_t first = bias[address >> 12];
+  return first && first == bias[(address + size - 1u) >> 12] ? reinterpret_cast<uint8_t*>(uintptr_t(first + address)) : nullptr;
+#endif
+}
 R360_JIT_HELPER(save_gprs) void r360_jit_h_save_gprs(uint32_t first, uint32_t source) {
   const auto& context = *rxj::g_active_context;
+  const uint32_t bytes = (32u - first) * 8u + 4u;
+  if (uint8_t* host = r360_jit_fast_range(uint32_t(context.r[1]) - 4u - bytes, bytes, true)) {
+    for (uint32_t reg = first; reg <= 31u; ++reg, host += 8) {
+      const uint64_t value = __builtin_bswap64(uint64_t(context.r[reg]));
+      std::memcpy(host, &value, 8);
+    }
+    const uint32_t lr = __builtin_bswap32(uint32_t(context.r[12]));
+    std::memcpy(host, &lr, 4);
+    return;
+  }
   uint8_t area[18 * 8 + 4];
   uint32_t at = 0;
   for (uint32_t reg = first; reg <= 31u; ++reg, at += 8) {
@@ -390,6 +417,18 @@ R360_JIT_HELPER(rest_gprs) void r360_jit_h_rest_gprs(uint32_t first, uint32_t so
   auto& context = *rxj::g_active_context;
   uint8_t area[18 * 8 + 4];
   const uint32_t gprs = (32u - first) * 8u;
+  const uint32_t base = uint32_t(context.r[1]) - 8u - gprs;
+  if (const uint8_t* host = r360_jit_fast_range(base, gprs + 4u, false)) {
+    for (uint32_t reg = first; reg <= 31u; ++reg, host += 8) {
+      uint64_t value;
+      std::memcpy(&value, host, 8);
+      context.r[reg] = __builtin_bswap64(value);
+    }
+    uint32_t lr;
+    std::memcpy(&lr, host, 4);
+    context.lr = __builtin_bswap32(lr);
+    return;
+  }
   if (!rxj::ReadSparseGuestMemory(uint32_t(context.r[1]) - 8u - gprs, area, gprs + 4)) {
     rxj::g_current_source_address = source;
     rxj::JitRecordFailure(rxj::kHIRBlockerGuestMemory, xe::cpu::hir::OPCODE_LOAD, source);

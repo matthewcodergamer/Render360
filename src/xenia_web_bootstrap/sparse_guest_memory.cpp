@@ -270,7 +270,9 @@ void RefreshFastPage(uint32_t page) {
   }
   const uint32_t bias = uint32_t(reinterpret_cast<uintptr_t>(entry->host)) - (page << kPageShift);
   g_load_bias[page] = entry->protection & kGuestRead ? bias : 0u;
-  g_store_bias[page] = (entry->protection & kGuestWrite) && !*entry->executable_aliases ? bias : 0u;
+  // Readable too: a window of the guest JIT that has stores also loads here.
+  g_store_bias[page] = (entry->protection & (kGuestRead | kGuestWrite)) == (kGuestRead | kGuestWrite) &&
+                               !*entry->executable_aliases ? bias : 0u;
 }
 // After a change to a backing page's host memory or alias word.
 void RefreshAliases(uint32_t backing_id, uint32_t backing_page) {

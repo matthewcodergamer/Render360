@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -291,6 +292,7 @@ class Emitter {
 
   bool Plan();
   void AllocateTemporaries();
+  void PlanWindows();
   bool EmitSegment(uint32_t k);
   bool EmitInstr(Instr* instr, uint32_t k, uint32_t source);
   bool Reject(const Instr* instr) {
@@ -373,9 +375,18 @@ class Emitter {
   }
   bool SetDest(const Instr* instr) {
     if (!instr->dest) return false;
+    if (IsNarrow(instr->dest)) Op(oF32DemoteF64);
     Set(LocalOf(instr->dest));
     return true;
   }
+  // Doubles that hold singles (IsNarrow): the value as an f32.
+  bool IsNarrow(const Value* v);
+  Cls StorageOf(const Value* v) { return !v->IsConstant() && IsNarrow(v) ? Cls::kF32 : ClassOf(v->type); }
+  void PushNarrow(const Value* v) {
+    if (v->IsConstant()) F32(float(v->constant.f64)); else Get(LocalOf(v));
+  }
+  bool SetNarrow(const Instr* instr) { Set(LocalOf(instr->dest)); return true; }
+  std::unordered_map<const Value*, bool> narrow_;
   void Jump(uint32_t k, uint32_t j);
   void UnwindCheck(uint32_t k);
   void FaultCheck();
@@ -425,6 +436,81 @@ class Emitter {
     BrIfUnlikely(0);
     Get(kLocHost); Get(kLocAddr); Op(oI32Add); Set(kLocHost);
   }
+  // Accesses of one segment at fixed distances from the same base (fields of
+  // an object, stack slots) share one lookup: the first computes the host
+  // address of the window's lowest byte, 0 if the window is not one readable
+  // (and, with stores in it, writable) piece of host memory. Mappings change
+  // in calls, and those start a segment; also when the first store to a fresh
+  // page gives it memory (EndLoadWindows).
+  struct Window {
+    uint32_t span = 0;
+    bool store = false;
+    uint32_t local = 0;
+    size_t ready_at = 0;  // code position of the lookup, 0 = not emitted
+    uint32_t last = 0;    // position of the last access
+  };
+  std::vector<Window> windows_;
+  std::unordered_map<const Instr*, std::pair<uint32_t, uint32_t>> window_of_;  // -> window, offset
+  // One inline load or store: Address, two blocks opened by the caller,
+  // HostAddress in the inner one, SlowAddress after it.
+  struct Access {
+    Window* window = nullptr;
+    uint32_t offset = 0;
+    bool late = false;
+  };
+  bool PushAddress(const Instr* i) {
+    using namespace xe::cpu::hir;
+    const uint32_t op = i->opcode->num;
+    if (!PushAs(i->src1.value, Cls::kI32)) return false;
+    if (op == OPCODE_LOAD_OFFSET || op == OPCODE_STORE_OFFSET) {
+      if (!PushAs(i->src2.value, Cls::kI32)) return false;
+      Op(oI32Add);
+    }
+    return true;
+  }
+  bool Address(const Instr* i, Access* access) {
+    auto it = window_of_.find(i);
+    if (it != window_of_.end()) {
+      access->window = &windows_[it->second.first];
+      access->offset = it->second.second;
+      access->late = access->window->ready_at != 0;
+      if (access->late) return true;
+    }
+    if (!PushAddress(i)) return false;
+    Set(kLocAddr);
+    if (Window* w = access->window) {
+      w->ready_at = code_.b.size();
+      Get(kLocAddr); I32(int32_t(access->offset)); Op(oI32Sub); Set(kLocPage);
+      const uint32_t table = w->store ? store_bias_ : load_bias_;
+      I32(0);
+      Get(kLocPage); I32(10); Op(oI32ShrU); I32(0x3FFFFC); Op(oI32And); Mem(oI32Load, 2, table);
+      Tee(kLocHost); Get(kLocPage); Op(oI32Add);
+      Get(kLocPage); I32(int32_t(w->span - 1)); Op(oI32Add);
+      I32(10); Op(oI32ShrU); I32(0x3FFFFC); Op(oI32And); Mem(oI32Load, 2, table);
+      Get(kLocHost); Op(oI32Ne); Get(kLocHost); Op(oI32Eqz); Op(oI32Or);
+      Op(oSelect); Set(w->local);
+    }
+    return true;
+  }
+  // Pushes the host address; the caller adds access.offset (0 without a window).
+  void HostAddress(const Access& access, uint32_t size, bool store) {
+    if (!access.window) { PageWalk(size, store); Get(kLocHost); return; }
+    Get(access.window->local); Op(oI32Eqz); BrIfUnlikely(0);
+    Get(access.window->local);
+  }
+  // After a helper that may have stored: a window looked up for loads only may
+  // still show the shared zero page. Its other accesses take the helpers.
+  void EndLoadWindows(const Instr* i) {
+    const uint32_t now = position_[i].second;
+    for (const auto& [index, segment] : load_windows_) {
+      const Window& w = windows_[index];
+      if (segment == position_[i].first && w.ready_at && w.last > now) { I32(0); Set(w.local); }
+    }
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> load_windows_;  // window, segment
+  void SlowAddress(const Instr* i, const Access& access) {
+    if (access.late) { PushAddress(i); Set(kLocAddr); }
+  }
   // Executor: intra-function control flow drops a pending expected-return
   // token (DiscardPendingGuestReturnMetadata).
   void DiscardReturnToken() { I32(int32_t(return_valid_)); I32(0); Mem(oI32Store8, 0, 0); }
@@ -436,7 +522,7 @@ uint32_t Emitter::LocalOf(const Value* v) {
   auto it = locals_.find(v);
   if (it != locals_.end()) return it->second;
   const uint32_t index = kFixedLocals + uint32_t(local_types_.size());
-  local_types_.push_back(WasmType(ClassOf(v->type)));
+  local_types_.push_back(WasmType(StorageOf(v)));
   locals_.emplace(v, index);
   return index;
 }
@@ -459,6 +545,7 @@ bool Emitter::Push(const Value* v) {
     return true;
   }
   Get(LocalOf(v));
+  if (IsNarrow(v)) Op(oF64PromoteF32);
   return true;
 }
 
@@ -628,23 +715,132 @@ void Emitter::AllocateTemporaries() {
         auto lu = last_use.find(v);
         auto pl = pooled_.find(v);
         if (repeated || lu == last_use.end() || pl == pooled_.end() || lu->second != pos) continue;
-        pool_free[class_index(ClassOf(v->type))].push_back(pl->second);
+        pool_free[class_index(StorageOf(v))].push_back(pl->second);
       }
       Value* d = i->dest;
       auto lu = d ? last_use.find(d) : last_use.end();
       if (lu == last_use.end() || pooled_.count(d)) continue;
-      const uint32_t c = class_index(ClassOf(d->type));
+      const uint32_t c = class_index(StorageOf(d));
       uint32_t index;
       if (!pool_free[c].empty()) {
         index = pool_free[c].back();
         pool_free[c].pop_back();
       } else {
         index = kFixedLocals + uint32_t(local_types_.size());
-        local_types_.push_back(WasmType(ClassOf(d->type)));
+        local_types_.push_back(WasmType(StorageOf(d)));
         pool_all[c].push_back(index);
       }
       pooled_[d] = index;
       if (lu->second == pos) pool_free[c].push_back(index);  // never read
+    }
+  }
+}
+
+// The value an address is a fixed distance from (null: a constant address),
+// and that distance, modulo 2^32.
+const Value* AddressRoot(const Value* v, uint32_t* offset) {
+  using namespace xe::cpu::hir;
+  for (;;) {
+    if (v->IsConstant()) { *offset += uint32_t(v->constant.u64); return nullptr; }
+    const Instr* def = v->def;
+    if (!def || !def->opcode || def->dest != v) return v;
+    const Value *a = def->src1.value, *b = def->src2.value;
+    switch (def->opcode->num) {
+      case OPCODE_ADD:
+        if (!IsInt(v->type) || Bits(v->type) < 32) return v;
+        if (b->IsConstant()) { *offset += uint32_t(b->constant.u64); v = a; continue; }
+        if (a->IsConstant()) { *offset += uint32_t(a->constant.u64); v = b; continue; }
+        return v;
+      case OPCODE_SUB:
+        if (!IsInt(v->type) || Bits(v->type) < 32 || !b->IsConstant()) return v;
+        *offset -= uint32_t(b->constant.u64); v = a; continue;
+      case OPCODE_ASSIGN:
+        if (a->type != v->type) return v;
+        v = a; continue;
+      case OPCODE_TRUNCATE: case OPCODE_ZERO_EXTEND: case OPCODE_SIGN_EXTEND:  // the low word stays
+        if (!IsInt(a->type) || Bits(a->type) < 32 || Bits(v->type) < 32) return v;
+        v = a; continue;
+      default:
+        return v;
+    }
+  }
+}
+
+void Emitter::PlanWindows() {
+  using namespace xe::cpu::hir;
+  constexpr uint32_t kMaxSpan = 2048;
+  struct Item { const Instr* instr; uint32_t offset, size, pos; bool store; };
+  std::vector<uint32_t> pool;  // window locals, shared by the segments
+  for (uint32_t k = 0; k < real_; ++k) {
+    std::map<const Value*, std::vector<Item>> roots;
+    for (const Instr* i = segments_[k].first; i && i != segments_[k].end; i = i->next) {
+      const uint32_t op = i->opcode->num;
+      const bool store = op == OPCODE_STORE || op == OPCODE_STORE_OFFSET;
+      if (!store && op != OPCODE_LOAD && op != OPCODE_LOAD_OFFSET) continue;
+      const Value* value = !store ? i->dest : op == OPCODE_STORE ? i->src2.value : i->src3.value;
+      if (!value || !i->src1.value) continue;
+      const Cls c = ClassOf(value->type);
+      if (c == Cls::kNone) continue;
+      const uint32_t size = c == Cls::kV128 ? 16 : c == Cls::kF64 ? 8 : c == Cls::kF32 ? 4 : Bits(value->type) / 8;
+      uint32_t offset = 0;
+      const Value* root = nullptr;
+      if (op == OPCODE_LOAD_OFFSET || op == OPCODE_STORE_OFFSET) {
+        if (!i->src2.value || !i->src2.value->IsConstant()) continue;
+        offset = uint32_t(i->src2.value->constant.u64);
+      }
+      root = AddressRoot(i->src1.value, &offset);
+      roots[root].push_back({i, offset, size, position_[i].second, store});
+    }
+    struct Range { uint32_t first, last, window; };
+    std::vector<Range> ranges;
+    for (auto& [root, items] : roots) {
+      if (items.size() < 2) continue;
+      std::sort(items.begin(), items.end(), [](const Item& x, const Item& y) {
+        return int32_t(x.offset) != int32_t(y.offset) ? int32_t(x.offset) < int32_t(y.offset) : x.pos < y.pos;
+      });
+      for (size_t from = 0; from < items.size();) {
+        const uint32_t low = items[from].offset;
+        uint32_t end = low + items[from].size;
+        size_t to = from + 1;
+        // Offsets wrap: compare distances from the lowest one.
+        while (to < items.size() && items[to].offset - low + items[to].size <= kMaxSpan) {
+          end = low + std::max(end - low, items[to].offset - low + items[to].size);
+          ++to;
+        }
+        if (to - from >= 2) {
+          Window w;
+          w.span = end - low;
+          Range range{~0u, 0, uint32_t(windows_.size())};
+          for (size_t n = from; n < to; ++n) {
+            w.store |= items[n].store;
+            range.first = std::min(range.first, items[n].pos);
+            range.last = std::max(range.last, items[n].pos);
+            window_of_[items[n].instr] = {range.window, items[n].offset - low};
+          }
+          w.last = range.last;
+          if (!w.store) load_windows_.push_back({range.window, k});
+          windows_.push_back(w);
+          ranges.push_back(range);
+        }
+        from = to;
+      }
+    }
+    // Linear scan over the windows' lifetimes.
+    std::sort(ranges.begin(), ranges.end(), [](const Range& x, const Range& y) { return x.first < y.first; });
+    std::vector<uint32_t> last(pool.size(), 0);
+    std::vector<bool> used(pool.size(), false);
+    for (const Range& range : ranges) {
+      size_t n = 0;
+      while (n < pool.size() && used[n] && last[n] >= range.first) ++n;
+      if (n == pool.size()) {
+        pool.push_back(kFixedLocals + uint32_t(local_types_.size()));
+        local_types_.push_back(kI32);
+        last.push_back(0);
+        used.push_back(false);
+      }
+      used[n] = true;
+      last[n] = range.last;
+      windows_[range.window].local = pool[n];
     }
   }
 }
@@ -662,13 +858,54 @@ bool IsControlFlow(uint32_t op) {
   }
 }
 
+// Whether the only thing done with `v` is rounding it to a single.
+bool OnlyRounded(const Value* v) {
+  if (!v->use_head) return false;
+  for (auto* use = v->use_head; use; use = use->next) {
+    const Instr* i = use->instr;
+    if (!i || !i->opcode || i->opcode->num != hir::OPCODE_CONVERT || !i->dest || i->dest->type != hir::FLOAT32_TYPE) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Whether an f64 value is certainly a single: every PPC single-precision
-// result is one, rounded and widened again.
-bool IsWidenedSingle(const Value* v) {
+// result is one, rounded and widened again. Such values live in f32 locals:
+// wasm engines keep each conversion, and those cost more than the arithmetic.
+// fadds, fsubs, fmuls, fdivs and fsqrts of singles then need no doubles. A
+// double has more than twice a single's bits, so rounding its result to a
+// single gives what one rounding does.
+bool Emitter::IsNarrow(const Value* v) {
+  using namespace xe::cpu::hir;
+  if (!v || v->type != FLOAT64_TYPE) return false;
   if (v->IsConstant()) return double(float(v->constant.f64)) == v->constant.f64;
   const Instr* def = v->def;
-  return def && def->opcode && def->opcode->num == hir::OPCODE_CONVERT && def->src1.value &&
-         def->src1.value->type == hir::FLOAT32_TYPE;
+  if (!def || !def->opcode || def->dest != v) return false;
+  auto known = narrow_.find(v);
+  if (known != narrow_.end()) return known->second;
+  bool narrow = false;
+  switch (def->opcode->num) {
+    case OPCODE_CONVERT:
+      narrow = def->src1.value && def->src1.value->type == FLOAT32_TYPE;
+      break;
+    case OPCODE_NEG: case OPCODE_ABS:
+      narrow = IsNarrow(def->src1.value);
+      break;
+    case OPCODE_ADD: case OPCODE_SUB: case OPCODE_MUL: case OPCODE_DIV:
+      narrow = OnlyRounded(v) && IsNarrow(def->src1.value) && IsNarrow(def->src2.value);
+      break;
+    case OPCODE_SQRT:
+      narrow = OnlyRounded(v) && IsNarrow(def->src1.value);
+      break;
+    case OPCODE_SELECT:
+      narrow = IsNarrow(def->src2.value) && IsNarrow(def->src3.value);
+      break;
+    default:
+      break;
+  }
+  narrow_[v] = narrow;
+  return narrow;
 }
 
 // fmadd / fmsub and their single forms (MUL_ADD_F64), fused. The product of
@@ -685,7 +922,7 @@ bool Emitter::EmitMulAdd(Instr* instr) {
   auto unfused = [&] { Push(a); Push(b); Op(oF64Mul); Push(c); Op(sub ? oF64Sub : oF64Add); };
   uint32_t checks = 0;
   for (const Value* v : {a, b == a ? nullptr : b}) {
-    if (!v || IsWidenedSingle(v)) continue;
+    if (!v || IsNarrow(v)) continue;
     Push(v); Op(oF32DemoteF64); Op(oF64PromoteF32); Push(v); Op(oF64Eq);
     if (checks++) Op(oI32And);
   }
@@ -850,15 +1087,14 @@ bool Emitter::EmitVector(Instr* instr, uint32_t source) {
       return SetDest(instr);
     case OPCODE_LOAD: case OPCODE_LOAD_OFFSET: {
       if (!is_vec(d) || (instr->flags & ~LOAD_STORE_BYTE_SWAP)) return Reject(instr);
-      if (!PushAs(a, Cls::kI32)) return Reject(instr);
-      if (op == OPCODE_LOAD_OFFSET) { if (!PushAs(b, Cls::kI32)) return Reject(instr); Op(oI32Add); }
-      Set(kLocAddr);
+      Access access;
+      if (!Address(instr, &access)) return Reject(instr);
       code_.u8(oBlock); code_.u8(kV128); ++extra_;
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;
-      PageWalk(16, false);
-      Get(kLocHost); V128Load(0);
+      HostAddress(access, 16, false); V128Load(access.offset);
       BrTo(1);
       code_.u8(oEnd); --extra_;
+      SlowAddress(instr, access);
       Get(kLocAddr);
       I32(int32_t(source));
       Call(kHLd128);
@@ -874,20 +1110,20 @@ bool Emitter::EmitVector(Instr* instr, uint32_t source) {
       Push(value);
       if (instr->flags & LOAD_STORE_BYTE_SWAP) { Push(value); ByteSwap32x4(); }
       Set(kLocTmpV);
-      if (!PushAs(a, Cls::kI32)) return Reject(instr);
-      if (op == OPCODE_STORE_OFFSET) { if (!PushAs(b, Cls::kI32)) return Reject(instr); Op(oI32Add); }
-      Set(kLocAddr);
+      Access access;
+      if (!Address(instr, &access)) return Reject(instr);
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;
-      PageWalk(16, true);
-      Get(kLocHost); Get(kLocTmpV); V128Store(0);
+      HostAddress(access, 16, true); Get(kLocTmpV); V128Store(access.offset);
       BrTo(1);
       code_.u8(oEnd); --extra_;
+      SlowAddress(instr, access);
       I32(int32_t(scratch_)); Get(kLocTmpV); V128Store(48);
       Get(kLocAddr);
       I32(int32_t(source));
       Call(kHSt128);
       FaultCheck();
+      EndLoadWindows(instr);
       code_.u8(oEnd); --extra_;
       return true;
     }
@@ -1227,10 +1463,11 @@ bool Emitter::EmitGeneric(Instr* instr, uint32_t source) {
   Call(kHExec);
   Op(oI32Eqz);
   IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+  EndLoadWindows(instr);
   if (instr->dest) {
     I32(int32_t(scratch_));
     LoadClass(ClassOf(instr->dest->type), 48);
-    Set(LocalOf(instr->dest));
+    SetDest(instr);
   }
   return true;
 }
@@ -1243,6 +1480,7 @@ bool Emitter::EmitInstr(Instr* instr, uint32_t k, uint32_t source) {
   if (reject_opcode_ == 0xFD || IsControlFlow(instr->opcode->num)) return false;
   code_.b.resize(mark);
   while (!hints_.empty() && hints_.back().first >= mark) hints_.pop_back();
+  for (Window& w : windows_) if (w.ready_at > mark) w.ready_at = 0;
   extra_ = extra;
   reject_opcode_ = 0;
   return EmitGeneric(instr, source);
@@ -1362,21 +1600,18 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
     case OPCODE_LOAD: case OPCODE_LOAD_OFFSET: {
       if (!d || (instr->flags & ~LOAD_STORE_BYTE_SWAP)) return Reject(instr);
       const Cls c = ClassOf(d->type);
-      if (c == Cls::kNone || !PushAs(a, Cls::kI32)) return Reject(instr);
-      if (op == OPCODE_LOAD_OFFSET) {
-        if (!PushAs(b, Cls::kI32)) return Reject(instr);
-        Op(oI32Add);
-      }
-      Set(kLocAddr);
+      Access access;
+      if (c == Cls::kNone || !Address(instr, &access)) return Reject(instr);
       if ((d->type == FLOAT32_TYPE || d->type == FLOAT64_TYPE) && (instr->flags & LOAD_STORE_BYTE_SWAP)) {
         // Swapped in a vector register: the value is needed in one anyway.
         const bool f64 = d->type == FLOAT64_TYPE;
         code_.u8(oBlock); code_.u8(kV128); ++extra_;  // done
         code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
-        PageWalk(f64 ? 8 : 4, false);
-        Get(kLocHost); Simd(f64 ? 0x5D : 0x5C); code_.u32(0); code_.u32(0);  // v128.load64_zero / load32_zero
+        HostAddress(access, f64 ? 8 : 4, false);
+        Simd(f64 ? 0x5D : 0x5C); code_.u32(0); code_.u32(access.offset);  // v128.load64_zero / load32_zero
         BrTo(1);
         code_.u8(oEnd); --extra_;
+        SlowAddress(instr, access);
         Get(kLocAddr); I32(int32_t(source));
         if (f64) { Call(kHLd64); Simd(0x12); } else { I32(0); Call(kHLd32); Simd(0x11); }
         FaultCheck();
@@ -1391,16 +1626,16 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       const bool wide = size == 8;
       code_.u8(oBlock); code_.u8(wide ? kI64 : kI32); ++extra_;  // done
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;                // slow
-      PageWalk(size, false);
-      Get(kLocHost);
+      HostAddress(access, size, false);
       switch (size) {
-        case 1: Mem(oI32Load8U, 0, 0); break;
-        case 2: Mem(oI32Load16U, 0, 0); break;
-        case 4: Mem(oI32Load, 0, 0); break;
-        default: Mem(oI64Load, 0, 0); break;
+        case 1: Mem(oI32Load8U, 0, access.offset); break;
+        case 2: Mem(oI32Load16U, 0, access.offset); break;
+        case 4: Mem(oI32Load, 0, access.offset); break;
+        default: Mem(oI64Load, 0, access.offset); break;
       }
       BrTo(1);
       code_.u8(oEnd); --extra_;
+      SlowAddress(instr, access);
       Get(kLocAddr);
       I32(int32_t(source));
       switch (d->type) {
@@ -1430,22 +1665,20 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         const bool f64 = c == Cls::kF64;
         Push(value); Simd(f64 ? 0x14 : 0x13); Tee(kLocTmpV); Get(kLocTmpV);  // splat
         Shuffle(f64 ? kSwap64 : kSwap32); Set(kLocTmpV);
-        if (!PushAs(a, Cls::kI32)) return Reject(instr);
-        if (op == OPCODE_STORE_OFFSET) {
-          if (!PushAs(b, Cls::kI32)) return Reject(instr);
-          Op(oI32Add);
-        }
-        Set(kLocAddr);
+        Access access;
+        if (!Address(instr, &access)) return Reject(instr);
         code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // done
         code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
-        PageWalk(size, true);
-        Get(kLocHost); Get(kLocTmpV); Simd(f64 ? 0x5B : 0x5A); code_.u32(0); code_.u32(0); code_.u8(0);  // store lane 0
+        HostAddress(access, size, true);
+        Get(kLocTmpV); Simd(f64 ? 0x5B : 0x5A); code_.u32(0); code_.u32(access.offset); code_.u8(0);  // store lane 0
         BrTo(1);
         code_.u8(oEnd); --extra_;
+        SlowAddress(instr, access);
         Get(kLocAddr); Get(kLocTmpV); Simd(f64 ? 0x1D : 0x1B); code_.u8(0);  // extract lane 0
         I32(int32_t(source));
         if (f64) { Call(kHSt64); } else { I32(0); Call(kHSt32); }
         FaultCheck();
+        EndLoadWindows(instr);
         code_.u8(oEnd); --extra_;
         return true;
       }
@@ -1455,24 +1688,21 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       if (c == Cls::kF32) Op(oI32ReinterpretF32);
       if (c == Cls::kF64) Op(oI64ReinterpretF64);
       Set(wide ? kLocTmp64B : kLocVal);
-      if (!PushAs(a, Cls::kI32)) return Reject(instr);
-      if (op == OPCODE_STORE_OFFSET) {
-        if (!PushAs(b, Cls::kI32)) return Reject(instr);
-        Op(oI32Add);
-      }
-      Set(kLocAddr);
+      Access access;
+      if (!Address(instr, &access)) return Reject(instr);
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // done
       code_.u8(oBlock); code_.u8(kVoid); ++extra_;  // slow
-      PageWalk(size, true);
-      Get(kLocHost); Get(wide ? kLocTmp64B : kLocVal);
+      HostAddress(access, size, true);
+      Get(wide ? kLocTmp64B : kLocVal);
       switch (size) {
-        case 1: Mem(oI32Store8, 0, 0); break;
-        case 2: Mem(oI32Store16, 0, 0); break;
-        case 4: Mem(oI32Store, 0, 0); break;
-        default: Mem(oI64Store, 0, 0); break;
+        case 1: Mem(oI32Store8, 0, access.offset); break;
+        case 2: Mem(oI32Store16, 0, access.offset); break;
+        case 4: Mem(oI32Store, 0, access.offset); break;
+        default: Mem(oI64Store, 0, access.offset); break;
       }
       BrTo(1);
       code_.u8(oEnd); --extra_;
+      SlowAddress(instr, access);
       Get(kLocAddr); Get(wide ? kLocTmp64B : kLocVal);
       I32(int32_t(source));
       switch (value->type) {
@@ -1484,6 +1714,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         default: return Reject(instr);
       }
       FaultCheck();
+      EndLoadWindows(instr);
       code_.u8(oEnd); --extra_;
       return true;
     }
@@ -1494,6 +1725,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       I32(int32_t(source));
       Call(kHMemset);
       FaultCheck();
+      EndLoadWindows(instr);
       return true;
     case OPCODE_ATOMIC_EXCHANGE: case OPCODE_ATOMIC_COMPARE_EXCHANGE: {
       const bool cas = op == OPCODE_ATOMIC_COMPARE_EXCHANGE;
@@ -1516,6 +1748,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         Op(oDrop);
       }
       FaultCheck();
+      EndLoadWindows(instr);
       return true;
     }
     case OPCODE_LOAD_CLOCK:
@@ -1576,8 +1809,9 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       if (!d || !a) return Reject(instr);
       const Cls dc = ClassOf(d->type), sc = ClassOf(a->type);
       if ((sc == Cls::kF32 || sc == Cls::kF64) && (dc == Cls::kF32 || dc == Cls::kF64)) {
+        if (sc == Cls::kF32 && dc == Cls::kF64) { Push(a); return SetNarrow(instr); }
+        if (sc == Cls::kF64 && dc == Cls::kF32 && IsNarrow(a)) { PushNarrow(a); return SetDest(instr); }
         Push(a);
-        if (sc == Cls::kF32 && dc == Cls::kF64) Op(oF64PromoteF32);
         if (sc == Cls::kF64 && dc == Cls::kF32) Op(oF32DemoteF64);
         return SetDest(instr);
       }
@@ -1610,6 +1844,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       if (!d || !a || d->type != a->type) return Reject(instr);
       const bool f32 = d->type == FLOAT32_TYPE;
       if (!f32 && d->type != FLOAT64_TYPE) return Reject(instr);
+      if (op == OPCODE_SQRT && IsNarrow(d)) { PushNarrow(a); Op(oF32Sqrt); return SetNarrow(instr); }
       if (op != OPCODE_SQRT) { if (f32) F32(1.0f); else F64(1.0); }
       Push(a);
       if (op != OPCODE_RECIP) Op(f32 ? oF32Sqrt : oF64Sqrt);
@@ -1645,6 +1880,10 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       const Cls dc = ClassOf(d->type), sc = ClassOf(a->type);
       if (dc == Cls::kF32 || dc == Cls::kF64) {
         if (d->type != a->type) return Reject(instr);
+        if (IsNarrow(d) && (op == OPCODE_NEG || op == OPCODE_ABS)) {
+          PushNarrow(a); Op(op == OPCODE_NEG ? oF32Neg : oF32Abs);
+          return SetNarrow(instr);
+        }
         Push(a);
         if (op == OPCODE_NEG) Op(dc == Cls::kF32 ? oF32Neg : oF64Neg);
         else if (op == OPCODE_ABS) Op(dc == Cls::kF32 ? oF32Abs : oF64Abs);
@@ -1696,11 +1935,12 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
           ClassOf(c3->type) != ClassOf(d->type) || !IsInt(a->type)) {
         return Reject(instr);
       }
-      Push(b); Push(c3);
+      const bool narrow = IsNarrow(d);
+      if (narrow) { PushNarrow(b); PushNarrow(c3); } else { Push(b); Push(c3); }
       Push(a);
       if (ClassOf(a->type) == Cls::kI64) { I64(0); Op(oI64Ne); }
       Op(oSelect);
-      return SetDest(instr);
+      return narrow ? SetNarrow(instr) : SetDest(instr);
     }
 
     case OPCODE_ADD: case OPCODE_SUB: case OPCODE_MUL: case OPCODE_DIV:
@@ -1716,11 +1956,11 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       const bool compare = op >= OPCODE_COMPARE_EQ && op <= OPCODE_COMPARE_UGE;
       // Floating point.
       if (lc == Cls::kF32 || lc == Cls::kF64) {
-        const bool f32 = lc == Cls::kF32;
         if (a->type != b->type) return Reject(instr);
+        const bool narrow = compare && IsNarrow(a) && IsNarrow(b), f32 = narrow || lc == Cls::kF32;
         if (compare) {
           if (!IsInt(d->type)) return Reject(instr);
-          Push(a); Push(b);
+          if (narrow) { PushNarrow(a); PushNarrow(b); } else { Push(a); Push(b); }
           switch (op) {
             case OPCODE_COMPARE_EQ: Op(f32 ? oF32Eq : oF64Eq); break;
             case OPCODE_COMPARE_NE: Op(f32 ? oF32Ne : oF64Ne); break;
@@ -1734,6 +1974,11 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
           return SetDest(instr);
         }
         if (d->type != a->type) return Reject(instr);
+        if (IsNarrow(d)) {
+          PushNarrow(a); PushNarrow(b);
+          Op(op == OPCODE_ADD ? oF32Add : op == OPCODE_SUB ? oF32Sub : op == OPCODE_MUL ? oF32Mul : oF32Div);
+          return SetNarrow(instr);
+        }
         switch (op) {
           case OPCODE_ADD: Push(a); Push(b); Op(f32 ? oF32Add : oF64Add); break;
           case OPCODE_SUB: Push(a); Push(b); Op(f32 ? oF32Sub : oF64Sub); break;
@@ -2225,6 +2470,7 @@ bool Emitter::Compile(std::vector<uint8_t>* out) {
   poll_source_ = JitPollSourceAddress();
   if (!Plan()) return false;
   AllocateTemporaries();
+  if (!JitDebugWatchAddress()) PlanWindows();
   FindEntries();
 
   // Function body (after the local declarations, which depend on it).

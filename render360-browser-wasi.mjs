@@ -36,7 +36,15 @@ export function createRender360BrowserImports({onStdout=null,onStderr=null}={}){
     }
     return WASI_SUCCESS;
   };
+  // A running title reads the monotonic clock thousands of times a second:
+  // no BigInt and no new view. The view detaches when the memory grows.
+  let words=new Uint32Array(0),wordsOf=null;
   const clockTimeGet=(clockId,_precision,timePtr)=>{
+    if(clockId===1&&typeof performance==='object'&&typeof performance.now==='function'&&!((timePtr>>>0)&7)){
+      if(!words.length||wordsOf!==holder.memory){memoryView(holder);wordsOf=holder.memory;words=new Uint32Array(wordsOf.buffer);}
+      const ns=Math.floor(performance.now()*1e6),high=Math.floor(ns/4294967296),at=timePtr>>>2;
+      if(at+1<words.length){words[at]=ns-high*4294967296;words[at+1]=high;return WASI_SUCCESS;}
+    }
     const view=memoryView(holder);
     const nowNs=clockId===1&&typeof performance==='object'&&typeof performance.now==='function'
       ? BigInt(Math.floor(performance.now()*1e6))

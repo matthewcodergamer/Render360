@@ -24,6 +24,7 @@ on:
       - 'xenia-ppc-sources.sh'
       - 'test-guest-jit-differential.mjs'
       - 'test-guest-jit-osr.mjs'
+      - 'test-guest-jit-sequences.mjs'
       - 'test-guest-fiber-spin-wait.mjs'
       - 'test-webgpu-shared-memory.mjs'
       - 'test-xma-decoder.mjs'
@@ -214,7 +215,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for test in jit-differential jit-osr fiber-spin-wait; do
+          for test in jit-differential jit-osr jit-sequences fiber-spin-wait; do
             timeout 300s node ./test-guest-$test.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm 2>jit-stderr.log \
               || { tail -n 40 jit-stderr.log; exit 1; }
           done

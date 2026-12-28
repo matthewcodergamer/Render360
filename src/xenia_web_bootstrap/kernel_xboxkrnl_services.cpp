@@ -33,6 +33,9 @@ extern "C" __attribute__((weak)) uint64_t r360_guest_clock_ns() {
 }
 extern "C" __attribute__((weak)) uint32_t r360_guest_clock_deterministic() { return 0; }
 extern "C" __attribute__((weak)) uint32_t r360_hir_total_instructions_millions() { return 0; }
+namespace render360::xenia_web {
+__attribute__((weak)) uint64_t HIRTotalInstructions() { return 0; }
+}
 
 #include <algorithm>
 #include <utility>
@@ -5951,6 +5954,14 @@ uint32_t GuestInterruptPollAddress() {
 
 void MaybeDeliverGuestInterrupts() {
   if ((++g_interrupt_poll & 63u) != 0) return;
+  // On the host's clock: not more often than every 50,000 instructions (about
+  // 25-60 us). Each check reads the clock, which is slow in a browser.
+  if (!r360_guest_clock_deterministic()) {
+    static uint64_t checked_at = 0;
+    const uint64_t total = HIRTotalInstructions();
+    if (total && total - checked_at < 50000u) return;
+    checked_at = total;
+  }
   DeliverGuestInterruptsNow();
 }
 
@@ -6008,6 +6019,7 @@ void DeliverGuestInterruptsNow() {
   // Waits that end by time alone (timer objects) are retried now and then.
   if (const uint64_t ms = MonotonicMillis(); ms - g_last_retry_ms >= 2u) {
     g_last_retry_ms = ms;
+    RefreshTimeStampBundle();
     GuestFiberNoteProgress();
   }
   if (!g_graphics_interrupt_callback) return;
@@ -6183,6 +6195,13 @@ void r360_kernel_service_set_caller(uint32_t r13, uint32_t lr, uint32_t r1) {
   r360k::g_caller_r13 = r13;
   r360k::g_caller_lr = lr;
   r360k::g_caller_r1 = r1;
+  // On the host's clock, once per million instructions (about half a
+  // millisecond) and every 2 ms from DeliverGuestInterruptsNow: reading that
+  // clock costs more than most services.
+  static uint32_t refreshed_at = 0;
+  const uint32_t million = r360_guest_clock_deterministic() ? 0u : r360_hir_total_instructions_millions();
+  if (million && million == refreshed_at) return;
+  refreshed_at = million;
   r360k::RefreshTimeStampBundle();
 }
 

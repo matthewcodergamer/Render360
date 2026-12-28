@@ -236,27 +236,66 @@ uint32_t PipelineId(const WebGpuPipelineDescription& description) {
 // endianness in the same way when the host cannot use them directly).
 struct Indices {
   uint32_t host_topology = 3;  // see WebGpuPipelineDescription::topology
-  std::vector<uint32_t> values;  // empty: non-indexed with vertex_count
+  std::vector<uint32_t> values;  // empty: packed, or non-indexed with vertex_count
+  // 16-bit guest indices the host uses as they are, two in a word (the low
+  // half first).
+  std::vector<uint32_t> packed;
+  uint32_t packed_count = 0;
   uint32_t vertex_count = 0;
   bool use_32bit = false;
+  void Clear() { host_topology = 3; values.clear(); packed.clear(); packed_count = vertex_count = 0; use_32bit = false; }
+  bool Indexed() const { return packed_count || !values.empty(); }
+  uint32_t Count() const { return packed_count ? packed_count : values.empty() ? vertex_count : uint32_t(values.size()); }
 };
 
-bool ReadGuestIndex(const XenosSoftDraw& draw, const reg::VGT_DRAW_INITIATOR& init, uint32_t i,
-                    xenos::Endian endian, uint32_t* out) {
-  if (i >= draw.index_size) return false;
-  if (init.index_size == xenos::IndexFormat::kInt16) {
-    // The GPU swaps whole 32-bit words, then takes the 16-bit half (as the
-    // software renderer's ReadIndex does).
-    const uint32_t address = draw.index_base + i * 2u;
-    uint32_t word = 0;
-    if (!ReadSparseGuestMemory(r360_kernel_gpu_address_to_virtual(address & ~3u), &word, 4)) return false;
-    *out = (xenos::GpuSwap(word, endian) >> ((address & 2u) * 8u)) & 0xFFFFu;
-    return true;
+// Guest words as they are in memory; a physical range that is one virtual
+// span is one copy.
+bool ReadGuestWordsRaw(uint32_t address, uint32_t* out, uint32_t count) {
+  const uint32_t last = (count - 1u) * 4u, first_virtual = r360_kernel_gpu_address_to_virtual(address);
+  if (address + last >= address && r360_kernel_gpu_address_to_virtual(address + last) == first_virtual + last) {
+    return ReadSparseGuestMemory(first_virtual, out, last + 4u);
   }
-  uint32_t v = 0;
-  if (!ReadSparseGuestMemory(r360_kernel_gpu_address_to_virtual(draw.index_base + i * 4u), &v, 4)) return false;
-  *out = xenos::GpuSwap(v, endian) & 0xFFFFFFu;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!ReadSparseGuestMemory(r360_kernel_gpu_address_to_virtual(address + i * 4u), out + i, 4)) return false;
+  }
   return true;
+}
+
+// The draw's index buffer, `offset` added to every index. The GPU swaps whole
+// 32-bit words, then takes the 16-bit half (as the software renderer's
+// ReadIndex does); `words` gets the swapped words from index_base's on.
+bool ReadGuestIndices(const XenosSoftDraw& draw, const reg::VGT_DRAW_INITIATOR& init, xenos::Endian endian,
+                      std::vector<uint32_t>& words) {
+  const uint32_t count = init.num_indices;
+  if (!count) { words.clear(); return true; }
+  if (count > draw.index_size) return false;
+  const bool half = init.index_size == xenos::IndexFormat::kInt16;
+  const uint32_t first = draw.index_base & ~3u;
+  words.resize(half ? ((draw.index_base & 2u) / 2u + count + 1u) / 2u : count);
+  // 32-bit indices are read from index_base itself, aligned or not.
+  if (!ReadGuestWordsRaw(half ? first : draw.index_base, words.data(), uint32_t(words.size()))) return false;
+  switch (endian) {
+    case xenos::Endian::kNone: break;
+    case xenos::Endian::k8in16:
+      for (uint32_t& w : words) w = ((w & 0x00FF00FFu) << 8) | ((w >> 8) & 0x00FF00FFu);
+      break;
+    default:
+      for (uint32_t& w : words) w = xenos::GpuSwap(w, endian);
+  }
+  return true;
+}
+
+// The host topology that draws the guest's indices as they are.
+constexpr uint32_t kConvertedTopology = 0xFFFFFFFFu;
+uint32_t HostTopology(xenos::PrimitiveType type) {
+  switch (type) {
+    case xenos::PrimitiveType::kPointList: return 0;
+    case xenos::PrimitiveType::kLineList: return 1;
+    case xenos::PrimitiveType::kLineStrip: return 2;
+    case xenos::PrimitiveType::kTriangleList: return 3;
+    case xenos::PrimitiveType::kTriangleStrip: return 4;
+    default: return kConvertedTopology;
+  }
 }
 
 bool BuildIndices(const XenosSoftDraw& draw, Indices& out) {
@@ -268,12 +307,30 @@ bool BuildIndices(const XenosSoftDraw& draw, Indices& out) {
   if (!indexed && init.source_select != xenos::SourceSelect::kAutoIndex) return false;
   const auto endian = xenos::Endian(regs[XE_GPU_REG_VGT_DMA_SIZE] >> 30);
   const uint32_t offset = regs[XE_GPU_REG_VGT_INDX_OFFSET];
-  std::vector<uint32_t> guest;
+  static std::vector<uint32_t> guest;
   if (indexed) {
+    static std::vector<uint32_t> words;
+    if (!ReadGuestIndices(draw, init, endian, words)) return false;
+    const bool half = init.index_size == xenos::IndexFormat::kInt16;
+    if (half && count && !(offset & 0xFFFFFFu) && !(draw.index_base & 2u)) {
+      const uint32_t topology = HostTopology(init.prim_type);
+      if (topology != kConvertedTopology) {
+        out.host_topology = topology;
+        if (count & 1u) words.back() &= 0xFFFFu;
+        out.packed.swap(words);
+        out.packed_count = count;
+        return true;
+      }
+    }
     guest.resize(count);
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!ReadGuestIndex(draw, init, i, endian, &guest[i])) return false;
-      guest[i] = (guest[i] + offset) & 0xFFFFFFu;
+    if (half) {
+      const uint32_t skip = (draw.index_base & 2u) / 2u;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = i + skip;
+        guest[i] = (((words[at / 2u] >> ((at & 1u) * 16u)) & 0xFFFFu) + offset) & 0xFFFFFFu;
+      }
+    } else {
+      for (uint32_t i = 0; i < count; ++i) guest[i] = ((words[i] & 0xFFFFFFu) + offset) & 0xFFFFFFu;
     }
   }
   auto index_at = [&](uint32_t i) { return indexed ? guest[i] : (i + offset) & 0xFFFFFFu; };
@@ -391,6 +448,7 @@ void FillSystemConstants(SpirvShaderTranslator::SystemConstants& c, bool primiti
 void PackFloatConstants(const Shader& shader, bool pixel, std::vector<uint32_t>& out) {
   const RegisterFile& regs = Regs();
   const auto& map = shader.constant_register_map();
+  out.clear();
   const uint32_t base = XE_GPU_REG_SHADER_CONSTANT_000_X + (pixel ? 256u * 4u : 0u);
   for (uint32_t i = 0; i < 4; ++i) {
     uint64_t bits = map.float_bitmap[i];
@@ -398,7 +456,9 @@ void PackFloatConstants(const Shader& shader, bool pixel, std::vector<uint32_t>&
     while (xe::bit_scan_forward(bits, &index)) {
       bits &= ~(uint64_t(1) << index);
       const uint32_t reg_index = base + (((i << 6) + index) << 2);
-      for (uint32_t c = 0; c < 4; ++c) out.push_back(regs[reg_index + c]);
+      const size_t at = out.size();
+      out.resize(at + 4);
+      std::memcpy(&out[at], &regs[reg_index], 16);
     }
   }
   if (out.empty()) out.assign(4, 0u);
@@ -724,7 +784,8 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   const uint32_t interpolator_count = uint32_t(xe::bit_count(interpolator_mask));
   std::vector<float> shaded;
   uint32_t shaded_count = 0;
-  Indices indices;
+  static Indices indices;  // keeps its buffers from draw to draw
+  indices.Clear();
   if (rectangle_list) {
     if (!ShadeXenosVertices(draw, shaded, &shaded_count)) return Skip(kSkipPrimitive);
     if (shaded_count < 3) return true;
@@ -814,7 +875,8 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
       (rectangle_list ? 0u : vertex_shader->GetUsedTextureMaskAfterTranslation()) |
       (pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0u);
   WebGpuRequestTextures(regs, used_texture_mask);
-  std::vector<uint32_t> binding_words;
+  static std::vector<uint32_t> binding_words;
+  binding_words.clear();
   for (const SpirvShader* shader : {vertex_shader, pixel_shader}) {
     if (!shader || (rectangle_list && shader == vertex_shader)) continue;
     for (const auto& t : shader->GetTextureBindingsAfterTranslation()) {
@@ -828,7 +890,7 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   // Constants.
   SpirvShaderTranslator::SystemConstants system{};
   FillSystemConstants(system, primitive_polygonal, viewport_info, used_texture_mask);
-  std::vector<uint32_t> float_vertex, float_pixel;
+  static std::vector<uint32_t> float_vertex, float_pixel;
   PackFloatConstants(*vertex_shader, false, float_vertex);
   if (pixel_shader) PackFloatConstants(*pixel_shader, true, float_pixel);
   else float_pixel.assign(4, 0u);
@@ -883,7 +945,8 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   }
 
   const uint32_t index_words =
-      indices.values.empty() ? 0u
+      indices.packed_count    ? uint32_t(indices.packed.size())
+      : indices.values.empty() ? 0u
                              : (indices.use_32bit ? uint32_t(indices.values.size())
                                                   : uint32_t((indices.values.size() + 1) / 2));
   const std::pair<const void*, uint32_t> constant_blocks[kConstantBlocks] = {
@@ -938,8 +1001,8 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   header.float_pixel_words = constant_words[2];
   header.bool_loop_words = constant_words[3];
   header.fetch_words = constant_words[4];
-  header.index_format = indices.values.empty() ? 0u : (indices.use_32bit ? 2u : 1u);
-  header.vertex_count = indices.values.empty() ? indices.vertex_count : uint32_t(indices.values.size());
+  header.index_format = !indices.Indexed() ? 0u : (indices.use_32bit ? 2u : 1u);
+  header.vertex_count = indices.Count();
   header.vertex_texture_mask = rectangle_list ? 0u : vertex_shader->GetUsedTextureMaskAfterTranslation();
   header.pixel_texture_mask = pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0u;
   header.binding_words = uint32_t(binding_words.size());
@@ -953,7 +1016,9 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   std::memcpy(w, binding_words.data(), binding_words.size() * 4);
   w += binding_words.size();
   if (index_words) {
-    if (indices.use_32bit) {
+    if (indices.packed_count) {
+      std::memcpy(w, indices.packed.data(), indices.packed.size() * 4);
+    } else if (indices.use_32bit) {
       std::memcpy(w, indices.values.data(), indices.values.size() * 4);
     } else {
       auto* h = reinterpret_cast<uint16_t*>(w);

@@ -684,10 +684,10 @@ Bytes prepareNormal(const Bytes& header, const Bytes& body) {
   uint32_t st = r360pkg_xex_prepare_normal_frame_begin(uint32_t(header.size()), uint32_t(header.size() + body.size()));
   if (st >= 100) Fail("NORMAL begin failed %u", st);
   Bytes stream;
-  size_t off = 0, pi = 0;
-  static const size_t kPattern[] = {17, 31, 67, 127, 251, 509};
+  size_t off = 0;
+  const size_t chunk = std::min<size_t>(r360pkg_io_capacity(), 1u << 20);
   while (off < body.size() && st != 2 && st < 100) {
-    const size_t n = std::min(body.size() - off, kPattern[pi++ % 6]);
+    const size_t n = std::min(body.size() - off, chunk);
     coreStage(body.data() + off, n);
     st = r360pkg_xex_prepare_normal_frame_accept(uint32_t(n));
     const uint32_t outn = r360pkg_xex_prepare_last_output_bytes();
@@ -699,13 +699,15 @@ Bytes prepareNormal(const Bytes& header, const Bytes& body) {
   }
   if (st != 2) Fail("NORMAL framing failed %u", st);
   const uint32_t expected = r360pkg_xex_decode_image_size();
-  if (stream.empty() || stream.size() > r360_lzx_input_capacity() || !expected || expected > r360_lzx_output_capacity())
-    Fail("NORMAL LZX bounds");
+  if (stream.empty() || !expected || r360_lzx_reserve(uint32_t(stream.size()), expected) != 1)
+    Fail("NORMAL LZX buffers: %zu bytes in, %u out", stream.size(), expected);
   r360_lzx_reset();
   std::memcpy(r360_lzx_input_buffer(), stream.data(), stream.size());
   const uint32_t ls = r360_lzx_decompress(uint32_t(stream.size()), expected, r360pkg_xex_prepare_normal_window_size());
   if (ls != 0 || r360_lzx_output_size() != expected) Fail("NORMAL LZX failed %u", ls);
-  return Bytes(r360_lzx_output_buffer(), r360_lzx_output_buffer() + expected);
+  Bytes image(r360_lzx_output_buffer(), r360_lzx_output_buffer() + expected);
+  r360_lzx_release();
+  return image;
 }
 
 Bytes prepareRetailXexImage(const Bytes& header, const Bytes& body, const Bytes& key) {
@@ -1127,6 +1129,7 @@ void stagePreparedPeImage(const Bytes& prepared, uint32_t xex_entry, const Bytes
   std::memcpy(reinterpret_cast<void*>(input), prepared.data(), prepared.size());
   if (r360_pe_guest_load_at_entry(input, uint32_t(prepared.size()), xex_entry) != 1)
     Fail("prepared PE guest load failed 0x%x", r360_pe_guest_status());
+  r360_xex_guest_mapper_release_input();
 }
 
 uint32_t RunScannedEntry(void*) { return r360_title_handoff_translate_scanned_entry(); }

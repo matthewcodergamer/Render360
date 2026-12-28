@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -381,6 +382,9 @@ struct Texture {
   texture_util::TextureGuestLayout guest_layout;
   bool loaded_base = false, loaded_mips = false;
   PageRange base_pages, mip_pages;
+  uint64_t host_bytes = 0;
+  uint64_t last_used_frame = 0;
+  uint64_t last_used_ms = 0;
   uint32_t GetGuestBaseSize() const { return guest_layout.base.level_data_extent_bytes; }
   uint32_t GetGuestMipsSize() const { return guest_layout.mips_total_extent_bytes; }
 };
@@ -415,11 +419,33 @@ struct Cache {
   TextureBinding bindings[32];
   uint32_t next_id = 1;
   bool load_shader_sent[Types::kLoadShaderCount] = {};
-  uint32_t loads = 0, load_failures = 0, created = 0;
+  uint32_t loads = 0, load_failures = 0, created = 0, destroyed = 0;
+  // Host memory of all textures and Xenia's limits for it
+  // (texture_cache_memory_limit_soft / _hard / _soft_lifetime).
+  uint64_t host_bytes = 0;
+  uint64_t soft_limit = 384ull << 20, hard_limit = 768ull << 20;
+  uint64_t soft_lifetime_ms = 30000;
+  uint64_t frame = 1, frame_ms = 0;
 };
 Cache& cache() {
   static Cache c;
   return c;
+}
+
+uint64_t HostMilliseconds() {
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return uint64_t(ts.tv_sec) * 1000ull + uint64_t(ts.tv_nsec) / 1000000ull;
+}
+
+uint32_t BytesPerTexel(WebGpuTextureFormat format) {
+  switch (format) {
+    case kWebGpuFormatR8Unorm: case kWebGpuFormatR8Snorm: return 1;
+    case kWebGpuFormatRG8Unorm: case kWebGpuFormatRG8Snorm: case kWebGpuFormatR16Float: return 2;
+    case kWebGpuFormatRGBA16Float: case kWebGpuFormatRG32Float: return 8;
+    case kWebGpuFormatRGBA32Float: return 16;
+    default: return 4;
+  }
 }
 
 // TextureCache::BindingInfoFromFetchConstant.
@@ -480,7 +506,11 @@ Texture* FindOrCreateTexture(const TextureKey& key) {
       key.GetDepthOrArraySize() > max_depth) {
     return nullptr;
   }
-  if (auto it = c.textures.find(key); it != c.textures.end()) return it->second.get();
+  if (auto it = c.textures.find(key); it != c.textures.end()) {
+    it->second->last_used_frame = c.frame;
+    it->second->last_used_ms = c.frame_ms;
+    return it->second.get();
+  }
   const HostFormat& host_format = GetHostFormat(key);
   if (!host_format.format || host_format.load_shader == kUnknown) return nullptr;
   auto texture = std::make_unique<Texture>();
@@ -495,6 +525,17 @@ Texture* FindOrCreateTexture(const TextureKey& key) {
   w[4] = key.GetHeight();
   w[5] = key.GetDepthOrArraySize();
   w[6] = key.mip_max_level + 1;
+  for (uint32_t level = 0; level <= key.mip_max_level; ++level) {
+    const uint32_t depth = key.dimension == xenos::DataDimension::k3D
+                               ? std::max(key.GetDepthOrArraySize() >> level, 1u)
+                               : key.GetDepthOrArraySize();
+    texture->host_bytes += uint64_t(std::max(key.GetWidth() >> level, 1u)) *
+                           std::max(key.GetHeight() >> level, 1u) * depth *
+                           BytesPerTexel(host_format.format);
+  }
+  texture->last_used_frame = c.frame;
+  texture->last_used_ms = c.frame_ms;
+  c.host_bytes += texture->host_bytes;
   ++c.created;
   Texture* result = texture.get();
   c.textures.emplace(key, std::move(texture));
@@ -773,9 +814,43 @@ uint32_t WebGpuTextureForBinding(const SpirvShader::TextureBinding& shader_bindi
   return texture && (texture->loaded_base || texture->loaded_mips) ? texture->id : 0;
 }
 
+void WebGpuTexturesEndFrame() {
+  Cache& c = cache();
+  const uint64_t now = HostMilliseconds();
+  if (c.host_bytes > c.soft_limit) {
+    std::vector<Texture*> oldest;
+    oldest.reserve(c.textures.size());
+    for (auto& [key, texture] : c.textures) {
+      // The frame just ended may still be on its way to the GPU.
+      if (texture->last_used_frame < c.frame) oldest.push_back(texture.get());
+    }
+    std::sort(oldest.begin(), oldest.end(), [](const Texture* a, const Texture* b) {
+      return a->last_used_frame != b->last_used_frame ? a->last_used_frame < b->last_used_frame
+                                                      : a->id < b->id;
+    });
+    bool destroyed_any = false;
+    for (Texture* texture : oldest) {
+      if (c.host_bytes <= c.soft_limit) break;
+      if (c.host_bytes <= c.hard_limit && texture->last_used_ms + c.soft_lifetime_ms > now) break;
+      if (!destroyed_any) {
+        destroyed_any = true;
+        for (TextureBinding& binding : c.bindings) binding.Reset();
+      }
+      *GpuStream().Begin(kGpuStreamTextureDestroy, 1) = texture->id;
+      c.host_bytes -= texture->host_bytes;
+      ++c.destroyed;
+      c.textures.erase(TextureKey(texture->key));
+    }
+  }
+  ++c.frame;
+  c.frame_ms = now;
+}
+
 void WebGpuTexturesReset() {
   Cache& c = cache();
   c.textures.clear();
+  c.host_bytes = 0;
+  c.frame_ms = HostMilliseconds();
   for (TextureBinding& binding : c.bindings) binding.Reset();
   for (bool& sent : c.load_shader_sent) sent = false;
 }
@@ -877,7 +952,16 @@ uint32_t WebGpuSamplerParameters(const RegisterFile& regs, const SpirvShader::Sa
 namespace rx = render360::xenia_web;
 
 extern "C" {
-// 0 textures, 1 created, 2 loads, 3 load failures.
+// Texture memory limits in MiB (0 keeps one as it is): above the soft limit
+// textures unused for 30 s go, above the hard limit any not in the last frame.
+__attribute__((used, export_name("r360_gpu_texture_set_limits_mb")))
+void r360_gpu_texture_set_limits_mb(uint32_t soft, uint32_t hard) {
+  auto& c = rx::cache();
+  if (soft) c.soft_limit = uint64_t(soft) << 20;
+  if (hard) c.hard_limit = uint64_t(hard) << 20;
+  if (c.hard_limit < c.soft_limit) c.hard_limit = c.soft_limit;
+}
+// 0 textures, 1 created, 2 loads, 3 load failures, 4 destroyed, 5 host MiB.
 __attribute__((used, export_name("r360_gpu_texture_stat")))
 uint32_t r360_gpu_texture_stat(uint32_t index) {
   auto& c = rx::cache();
@@ -886,6 +970,8 @@ uint32_t r360_gpu_texture_stat(uint32_t index) {
     case 1: return c.created;
     case 2: return c.loads;
     case 3: return c.load_failures;
+    case 4: return c.destroyed;
+    case 5: return uint32_t(c.host_bytes >> 20);
     default: return 0;
   }
 }

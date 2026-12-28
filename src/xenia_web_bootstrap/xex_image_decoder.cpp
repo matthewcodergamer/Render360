@@ -31,7 +31,12 @@ constexpr uint32_t kXexHeaderExecutionInfo = 0x00040006u;
 
 void Reset(ImageMetadata* out) {
   if (!out) return;
-  *out = ImageMetadata{};
+  // Cleared in place: with 4096 page descriptors a temporary is as large as
+  // the package core's whole stack.
+  static_assert(kDecodeIdle == 0);
+  __builtin_memset(static_cast<void*>(out), 0, sizeof(*out));
+  out->encryption_type = 0xFFFFFFFFu;
+  out->compression_type = 0xFFFFFFFFu;
 }
 
 uint32_t Decode(const uint8_t* bytes, uint32_t length, ImageMetadata* out) {

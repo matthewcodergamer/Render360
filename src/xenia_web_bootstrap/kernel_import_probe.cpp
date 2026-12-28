@@ -46,7 +46,8 @@ struct KernelServiceTraceEntry {
   bool used = false;
 };
 
-constexpr uint32_t kMaxKernelImports = 256;
+// Large retail titles import far more than 256 xboxkrnl/XAM functions.
+constexpr uint32_t kMaxKernelImports = 2048;
 // Rolling window of the most recent kernel calls. Sequence numbers keep the
 // full ordering even after older entries are overwritten.
 constexpr uint32_t kMaxKernelServiceTrace = 256;

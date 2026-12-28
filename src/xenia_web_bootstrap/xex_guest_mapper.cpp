@@ -294,6 +294,13 @@ uint32_t r360_xex_guest_mapper_patch_u32_be(uint32_t address, uint32_t value) {
              ? 1u
              : 0u;
 }
+// The prepared image has been copied into guest memory: give its staging copy
+// back (tens of megabytes for a retail title, held for the whole run before).
+void r360_xex_guest_mapper_release_input() {
+  std::free(render360::xenia_web::g_input);
+  render360::xenia_web::g_input = nullptr;
+  render360::xenia_web::g_input_capacity = 0;
+}
 uint32_t r360_xex_guest_mapper_reserve_input(uint32_t required_capacity) {
   return render360::xenia_web::ReserveXexGuestInput(required_capacity) ? 1u
                                                                        : 0u;

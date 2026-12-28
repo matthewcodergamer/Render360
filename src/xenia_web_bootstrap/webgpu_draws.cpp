@@ -560,6 +560,7 @@ void WebGpuSwap(const uint32_t* fetch_constant) {
   std::memcpy(w, fetch_constant, 6 * sizeof(uint32_t));
   w[6] = texture;
   w[7] = swizzle;
+  WebGpuTexturesEndFrame();
 }
 
 bool WebGpuIssueDraw(const XenosSoftDraw& draw) {

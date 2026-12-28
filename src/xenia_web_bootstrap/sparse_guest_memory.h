@@ -43,6 +43,11 @@ uint32_t SparseGuestGpuGeneration(uint32_t virtual_address);
 const uint8_t* SparseGuestPageHost(uint32_t virtual_address);
 uint32_t SparseGuestMappedPageCount();
 uint32_t SparseGuestBackingPageCount();
+// Host memory guest pages really use (pages cost nothing until written).
+uint32_t SparseGuestCommittedKilobytes();
+// Zeroes a writable guest range. Whole untouched pages stay untouched and
+// whole granules give their host memory back instead of being cleared.
+bool ZeroSparseGuestMemory(uint32_t virtual_address, uint32_t size);
 uint32_t SparseGuestLastFaultAddress();
 uint32_t SparseGuestLastFaultCode();
 
@@ -74,6 +79,8 @@ uint32_t r360_sparse_guest_memory_write_u32_be(uint32_t virtual_address,
                                                uint32_t value);
 uint32_t r360_sparse_guest_memory_mapped_pages();
 uint32_t r360_sparse_guest_memory_backing_pages();
+uint32_t r360_sparse_guest_memory_committed_kb();
+uint32_t r360_sparse_guest_memory_zero(uint32_t virtual_address, uint32_t size);
 uint32_t r360_sparse_guest_memory_last_fault_address();
 uint32_t r360_sparse_guest_memory_last_fault_code();
 uint64_t r360_generated_guest_load_scalar(uint32_t virtual_address,

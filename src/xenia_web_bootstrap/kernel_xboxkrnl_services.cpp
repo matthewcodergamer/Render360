@@ -230,16 +230,7 @@ bool WrF32(uint32_t a, float f) {
   std::memcpy(&bits, &f, sizeof(bits));
   return Wr32(a, bits);
 }
-bool ZeroGuest(uint32_t address, uint32_t size) {
-  static const uint8_t zeros[256] = {};
-  while (size) {
-    const uint32_t chunk = std::min<uint32_t>(size, sizeof(zeros));
-    if (!Wr(address, zeros, chunk)) return false;
-    address += chunk;
-    size -= chunk;
-  }
-  return true;
-}
+bool ZeroGuest(uint32_t address, uint32_t size) { return ZeroSparseGuestMemory(address, size); }
 bool FillGuest32(uint32_t address, uint32_t count, uint32_t value) {
   for (uint32_t i = 0; i < count; ++i) {
     if (!Wr32(address + i * 4u, value)) return false;
@@ -707,14 +698,6 @@ bool EnsurePhysicalViews(uint32_t physical, uint32_t size) {
   return true;
 }
 
-bool PhysicalRangeFree(uint32_t base, uint32_t size) {
-  const uint64_t end = uint64_t(base) + size;
-  for (const auto& [b, s] : PhysicalRanges()) {
-    if (uint64_t(base) < uint64_t(b) + s && uint64_t(b) < end) return false;
-  }
-  return true;
-}
-
 uint32_t AllocatePhysical(uint32_t size, uint32_t protect_bits,
                           uint32_t min_address, uint32_t max_address,
                           uint32_t alignment) {
@@ -741,25 +724,33 @@ uint32_t AllocatePhysical(uint32_t size, uint32_t protect_bits,
                                      uint64_t(view_offset) + view_size - 1u);
   if (high < low || high - low + 1 < adjusted_size) return 0;
   // Top-down placement, as Xenia's MmAllocatePhysicalMemoryEx requests.
+  // Ranges never overlap, so the one starting closest below a candidate's end
+  // is the only one that can block it; the next candidate is right below that
+  // range (not one alignment step down, which cost a full scan per step).
   uint64_t candidate = (high + 1 - adjusted_size) & ~uint64_t(adjusted_alignment - 1u);
   while (candidate >= low) {
-    if (PhysicalRangeFree(uint32_t(candidate), adjusted_size)) {
-      const uint32_t physical = uint32_t(candidate);
-      const uint32_t virtual_address = view_base + physical - view_offset;
-      if (!EnsurePhysicalViews(physical, adjusted_size) ||
-          !ZeroGuest(virtual_address, adjusted_size)) {
-        return 0;
+    const auto above = PhysicalRanges().lower_bound(uint32_t(candidate + adjusted_size));
+    if (above != PhysicalRanges().begin()) {
+      const auto below = std::prev(above);
+      if (uint64_t(below->first) + below->second > candidate) {
+        if (below->first < adjusted_size) return 0;
+        candidate = (below->first - adjusted_size) & ~(adjusted_alignment - 1u);
+        continue;
       }
-      PhysicalRanges()[physical] = adjusted_size;
-      ++g_physical_ranges_generation;
-      PhysicalVirtualBases()[physical] = virtual_address;
-      PhysicalByVirtual()[virtual_address] = {virtual_address, physical,
-                                                adjusted_size, page_size,
-                                                protect_bits};
-      return virtual_address;
     }
-    if (candidate < adjusted_alignment) break;
-    candidate -= adjusted_alignment;
+    const uint32_t physical = uint32_t(candidate);
+    const uint32_t virtual_address = view_base + physical - view_offset;
+    if (!EnsurePhysicalViews(physical, adjusted_size) ||
+        !ZeroGuest(virtual_address, adjusted_size)) {
+      return 0;
+    }
+    PhysicalRanges()[physical] = adjusted_size;
+    ++g_physical_ranges_generation;
+    PhysicalVirtualBases()[physical] = virtual_address;
+    PhysicalByVirtual()[virtual_address] = {virtual_address, physical,
+                                              adjusted_size, page_size,
+                                              protect_bits};
+    return virtual_address;
   }
   return 0;
 }
@@ -809,7 +800,7 @@ struct KernelObject {
 };
 
 constexpr uint32_t kHandleBase = 0xF8000000u;
-constexpr uint32_t kMaxObjects = 4096u;
+constexpr uint32_t kMaxObjects = 16384u;
 std::vector<KernelObject>& Objects() {
   static std::vector<KernelObject> objects;
   return objects;
@@ -865,11 +856,37 @@ KernelObject* FindObjectByName(const std::string& name) {
   return nullptr;
 }
 
+// Pool blocks of a created thread, by KTHREAD: freed once the thread has
+// finished and no handle refers to it.
+struct ThreadBlocks {
+  uint32_t pcr = 0;
+  uint32_t tls = 0;
+  bool finished = false;
+};
+std::map<uint32_t, ThreadBlocks>& CreatedThreadBlocks() {
+  static std::map<uint32_t, ThreadBlocks> blocks;
+  return blocks;
+}
+void ReleaseThreadBlocksIfUnused(uint32_t kthread) {
+  const auto it = CreatedThreadBlocks().find(kthread);
+  if (it == CreatedThreadBlocks().end() || !it->second.finished) return;
+  if (it->second.pcr) {
+    PoolFree(it->second.pcr);
+    PoolFree(it->second.tls);
+    it->second.pcr = it->second.tls = 0;
+  }
+  if (FindObjectByGuest(kthread)) return;
+  PoolFree(kthread);
+  CreatedThreadBlocks().erase(it);
+}
+
 void MaybeDestroyObject(uint32_t slot) {
   auto& object = Objects()[slot];
   if (!object.used || object.handle_count || object.pointer_count) return;
   if (object.owns_guest && object.guest) PoolFree(object.guest);
+  const uint32_t kthread = object.type == ObjectType::kThread ? object.guest : 0u;
   object = {};
+  if (kthread) ReleaseThreadBlocksIfUnused(kthread);
 }
 
 // Current thread identity: the KTHREAD pointer at KPCR+0x100, exactly as the
@@ -1280,6 +1297,7 @@ uint32_t PrepareThreadObjects(uint32_t native, uint32_t start_address,
                                            thread_id)) {
     return 0;
   }
+  CreatedThreadBlocks()[kthread] = {pcr, tls_address, false};
   return kthread;
 }
 
@@ -1687,8 +1705,13 @@ uint32_t ReadVfs(VfsEntry& entry, uint32_t entry_index, uint64_t offset,
   if (uint64_t(guest_buffer) + length > 0x100000000ull) return X_STATUS_ACCESS_VIOLATION;
   if (offset >= entry.size) return X_STATUS_END_OF_FILE;
   const uint32_t count = uint32_t(std::min<uint64_t>(length, entry.size - offset));
+  uint32_t done = 0;
+  std::vector<uint8_t> chunk;
+retry:
   if (entry.has_data) {
-    if (!Wr(guest_buffer, entry.data.data() + offset, count)) return X_STATUS_ACCESS_VIOLATION;
+    if (!Wr(guest_buffer + done, entry.data.data() + offset + done, count - done)) {
+      return X_STATUS_ACCESS_VIOLATION;
+    }
     *read = count;
     ++g_vfs_reads;
     g_vfs_bytes_read += count;
@@ -1696,8 +1719,7 @@ uint32_t ReadVfs(VfsEntry& entry, uint32_t entry_index, uint64_t offset,
   }
 #if defined(__wasm__)
   if (entry.host_fd) {
-    std::vector<uint8_t> chunk(std::min<uint32_t>(count, 1u << 20));
-    uint32_t done = 0;
+    chunk.resize(std::min<uint32_t>(count, 1u << 20));
     while (done < count) {
       const uint32_t want = std::min<uint32_t>(count - done, uint32_t(chunk.size()));
       __wasi_iovec_t iov{chunk.data(), want};
@@ -1705,8 +1727,11 @@ uint32_t ReadVfs(VfsEntry& entry, uint32_t entry_index, uint64_t offset,
       const __wasi_errno_t err = __wasi_fd_pread(
           entry.host_fd, &iov, 1, entry.host_offset + offset + done, &got);
       if (err != __WASI_ERRNO_SUCCESS || got == 0) {
-        if (done) break;
-        g_host_io = {entry_index, offset, count, uint32_t(err)};
+        if (err == __WASI_ERRNO_SUCCESS && done) break;
+        // The bytes are not in host memory yet. This guest thread waits for
+        // them where it is, as it would for the disc drive, and carries on.
+        g_host_io = {entry_index, offset + done, count - done, uint32_t(err)};
+        if (GuestFiberHostIoWait()) goto retry;
         g_wait = {};
         g_wait.object = entry_index;
         g_wait.reason = kWaitReasonHostIo;
@@ -1724,8 +1749,7 @@ uint32_t ReadVfs(VfsEntry& entry, uint32_t entry_index, uint64_t offset,
 #elif defined(R360_NATIVE)
   // Native host: host_fd is a real POSIX descriptor opened by the app/runner.
   if (entry.host_fd) {
-    std::vector<uint8_t> chunk(std::min<uint32_t>(count, 1u << 20));
-    uint32_t done = 0;
+    chunk.resize(std::min<uint32_t>(count, 1u << 20));
     while (done < count) {
       const uint32_t want = std::min<uint32_t>(count - done, uint32_t(chunk.size()));
       const ssize_t got = ::pread(int(entry.host_fd), chunk.data(), want,
@@ -1749,6 +1773,7 @@ uint32_t ReadVfs(VfsEntry& entry, uint32_t entry_index, uint64_t offset,
   }
 #endif
   g_host_io = {entry_index, offset, count, 0};
+  if (GuestFiberHostIoWait()) goto retry;
   g_wait = {};
   g_wait.object = entry_index;
   g_wait.reason = kWaitReasonHostIo;
@@ -4015,6 +4040,9 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
         PhysicalRanges().erase(it->second.physical_address);
         ++g_physical_ranges_generation;
         PhysicalVirtualBases().erase(it->second.physical_address);
+        // The pages stay reachable (they read zeros), but their host memory
+        // goes back: without this every block a title ever used stayed resident.
+        ZeroGuest(it->second.virtual_address, it->second.size);
         PhysicalByVirtual().erase(it);
       }
       return 0;
@@ -5920,6 +5948,13 @@ void DeliverGuestInterruptsNow() {
 }
 
 bool FinishGuestThreadFiber(uint32_t native, bool returned, uint32_t exit_code) {
+  const uint32_t kthread = r360_guest_thread_kthread(native);
+  const auto release_blocks = [kthread] {
+    const auto it = CreatedThreadBlocks().find(kthread);
+    if (it == CreatedThreadBlocks().end()) return;
+    it->second.finished = true;
+    ReleaseThreadBlocksIfUnused(kthread);
+  };
   if (g_terminal.kind == kTerminalThreadExit) {
     // ExTerminateThread already marked and terminated it. The service state
     // it left (terminal) is not the next fiber's: a thread resuming in the
@@ -5927,11 +5962,13 @@ bool FinishGuestThreadFiber(uint32_t native, bool returned, uint32_t exit_code) 
     g_terminal = {};
     g_status = kKernelServiceSuccess;
     g_handled = true;
+    release_blocks();
     return true;
   }
   if (!returned) return false;
-  MarkThreadExited(r360_guest_thread_kthread(native), exit_code);
+  MarkThreadExited(kthread, exit_code);
   r360_guest_thread_terminate(native, exit_code);
+  release_blocks();
   return true;
 }
 
@@ -5959,6 +5996,7 @@ void ResetExtendedKernelServices() {
   g_debug_log_total = 0;
   Input() = {};
   Input()[0].connected = true;
+  CreatedThreadBlocks().clear();
   PoolUsed().clear();
   PoolFreeList().clear();
   g_pool_top = kPoolBase;

@@ -172,6 +172,8 @@ uint32_t r360_lzx_input_capacity(void);  // xex_lzx_probe.cpp
 uint8_t* r360_lzx_output_buffer(void);  // xex_lzx_probe.cpp
 uint32_t r360_lzx_output_capacity(void);  // xex_lzx_probe.cpp
 uint32_t r360_lzx_output_size(void);  // xex_lzx_probe.cpp
+void r360_lzx_release(void);  // xex_lzx_probe.cpp
+uint32_t r360_lzx_reserve(uint32_t input_size, uint32_t output_size);  // xex_lzx_probe.cpp
 void r360_lzx_reset(void);  // xex_lzx_probe.cpp
 uint32_t r360_lzx_status(void);  // xex_lzx_probe.cpp
 uint32_t r360_native_fiber_finish(void);  // guest_fibers.cpp
@@ -508,6 +510,7 @@ uint32_t r360_xex_guest_mapper_load(uint32_t virtual_address, uintptr_t source_p
 uint32_t r360_xex_guest_mapper_map_section(uint32_t virtual_address, uint32_t virtual_size, uint32_t final_protection);  // xex_guest_mapper.cpp
 uint32_t r360_xex_guest_mapper_mapped_bytes(void);  // xex_guest_mapper.cpp
 uint32_t r360_xex_guest_mapper_patch_u32_be(uint32_t address, uint32_t value);  // xex_guest_mapper.cpp
+void r360_xex_guest_mapper_release_input(void);  // xex_guest_mapper.cpp
 uint32_t r360_xex_guest_mapper_reserve_input(uint32_t required_capacity);  // xex_guest_mapper.cpp
 void r360_xex_guest_mapper_reset(void);  // xex_guest_mapper.cpp
 uint32_t r360_xex_guest_mapper_section_count(void);  // xex_guest_mapper.cpp

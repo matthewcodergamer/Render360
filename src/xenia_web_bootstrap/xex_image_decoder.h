@@ -23,7 +23,8 @@ enum SectionType : uint32_t {
   kSectionReadOnlyData = 3,
 };
 
-constexpr uint32_t kMaxPageDescriptors = 256;
+// One per 64 KiB image page in the worst case: 256 stopped at 16 MiB images.
+constexpr uint32_t kMaxPageDescriptors = 4096;
 
 struct PageDescriptor {
   uint32_t type = 0;

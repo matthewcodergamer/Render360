@@ -1,8 +1,8 @@
 {
   "release": 75,
   "wasm": "render360_xenia_core.wasm",
-  "sha256": "3b5accf413a8b25bb328af64ece474a1192521c8f7b0dfebf0e8a0c33b039144",
-  "bytes": 334340,
-  "embedded_gzip_bytes": 14144,
+  "sha256": "998cc31b63efdd71af5610f46ccf6e947316e81a7635db59efa8b597cbe8089c",
+  "bytes": 334213,
+  "embedded_gzip_bytes": 13986,
   "source": "build-core.sh"
 }

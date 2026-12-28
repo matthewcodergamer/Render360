@@ -26,7 +26,7 @@ must(!has(html,'&#x1008CC;')&&!has(html,'&#x100185;'),'initial toolbar must not 
 must(['libraryView','detailView','gameSettingsView','appSettingsView','runtimeView'].every(id=>has(html,`id="${id}"`)),'all primary views must remain deployed');
 must(has(html,'id="performanceHud"')&&has(html,'id="hudGraph"'),'runtime HUD must remain deployed');
 
-must(has(app,'Render360Runtime')&&has(app,'persistGameSource')&&has(app,'pollGamepads'),'canonical app must retain runtime, storage and gamepad behavior');
+must(has(app,'Render360Runtime')&&has(app,'persistGameSource')&&has(app,'installGameInput'),'canonical app must retain runtime, storage and gamepad behavior');
 must(has(behavior,"import './ui.js';")&&has(behavior,"import './developer-console.js';"),'UI behavior must use canonical modules');
 must(has(behavior,'scheduleAutoPlay')&&has(behavior,'hydrateMissingArtwork')&&has(behavior,'clearGameCopies'),'canonical UI behavior must retain launch, artwork and storage behavior');
 must(has(ui,"'./styles/xenios.css'")&&has(ui,"'./styles/controller.css'"),'UI module must reference semantic stylesheet names');

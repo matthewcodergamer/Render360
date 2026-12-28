@@ -212,13 +212,14 @@ export function formatPerf(s) {
     `GPU timestamp ${s.gpuMsPerSecond === null ? 'unavailable' : f(s.gpuMsPerSecond, 1) + ' ms/s'}`,
     `Bottleneck: ${s.bottleneck}`,
     `Frames submitted ${f(s.submittedPerSecond, 0)}/s   presented ${f(s.presentedPerSecond, 0)}/s`,
-    'Audio: not implemented (no XMA yet)',
+    `Sound: ${s.audio?.state ?? 'off'}   buffered ${f((s.audio?.level ?? NaN) * 1000, 0)} ms   gaps ${s.audio?.underruns ?? 0}`,
   ].join('\n');
 }
 
 // Overlay element, toggled with the ` key (or globalThis.render360PerfOverlay.toggle()).
-export function createPerfOverlay(doc = globalThis.document) {
+export function createPerfOverlay(doc = globalThis.document, {visible = true} = {}) {
   if (!doc) return null;
+  globalThis.render360PerfOverlay?.remove?.();
   const el = doc.createElement('pre');
   el.setAttribute('aria-live', 'off');
   el.style.cssText = 'position:fixed;top:8px;left:8px;z-index:9998;margin:0;padding:8px 10px;' +
@@ -247,9 +248,9 @@ export function createPerfOverlay(doc = globalThis.document) {
     ctx.fillStyle = '#e8f5e9';
     times.forEach((ms, i) => { const h = 60 - y(ms); ctx.fillRect(i * 2, 60 - h, 2, h); });
   };
-  let visible = true;
+  if (!visible) box.style.display = 'none';
   const toggle = () => { visible = !visible; box.style.display = visible ? '' : 'none'; };
-  // L downloads the run log (globalThis.render360Perf.exportLog).
+  // F9 downloads the run log (globalThis.render360Perf.exportLog).
   const download = () => {
     const perf = globalThis.render360Perf;
     if (!perf?.exportLog) return;
@@ -263,12 +264,12 @@ export function createPerfOverlay(doc = globalThis.document) {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   };
-  const onKey = e => { if (e.key === '`') toggle(); else if (e.key === 'L' || e.key === 'l') download(); };
+  const onKey = e => { if (e.key === '`') toggle(); else if (e.key === 'F9') download(); };
   doc.addEventListener('keydown', onKey);
   const overlay = {
     element: el,
     toggle,
-    update(snapshot) { if (visible) { el.textContent = formatPerf(snapshot) + '\n[`] hide   [L] download log'; drawGraph(snapshot.frameTimes || []); } },
+    update(snapshot) { if (visible) { el.textContent = formatPerf(snapshot) + '\n[`] hide   [F9] download log'; drawGraph(snapshot.frameTimes || []); } },
     download,
     remove() { doc.removeEventListener('keydown', onKey); box.remove(); },
   };

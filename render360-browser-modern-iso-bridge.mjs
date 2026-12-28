@@ -294,7 +294,7 @@ export async function runModernXboxIso(file,config={}){
     const renderer=createTitleRenderer({bootstrap,config,onMessage:message=>hostLog('info',message)});
     activePresenter=renderer;
     await renderer.ready;if(run!==activeRun)return null;
-    const guestRun=browserGuestRunOptions({bootstrap,config,onSlice:renderer.onSlice,gpuTimestampMs:renderer.gpuTimestampMs,onFrame:renderer.onFrame,onProgress:message=>{if(run===activeRun){setText('boundaryTitle','Game running');setText('boundaryText',message);}}});
+    const guestRun=browserGuestRunOptions({bootstrap,config,onSlice:renderer.onSlice,throttle:renderer.throttle,gpuTimestampMs:renderer.gpuTimestampMs,onFrame:renderer.onFrame,onProgress:message=>{if(run===activeRun){setText('boundaryTitle','Game running');setText('boundaryText',message);}}});
     const handoff=await handoffXboxIsoBrowser({core,file,bootstrap,entryBytes:ENTRY_WINDOW_BYTES,guestRun});if(run!==activeRun)return handoff.result;
     const {result,threadScheduler,primaryThread,schedulerReport,schedulerBlocker}=handoff;
     let ppcSession=handoff.ppcSession??null;

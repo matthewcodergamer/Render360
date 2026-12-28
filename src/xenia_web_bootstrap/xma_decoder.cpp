@@ -66,11 +66,16 @@ struct ContextData {
   uint32_t output_read() const { return Get(9, 0, 5); }
 };
 
+// Context pointers are physical addresses; a title that passed a virtual one
+// (which the hardware could not read) gets that memory.
+uint32_t BufferAddress(uint32_t address) {
+  return address < 0x20000000u ? r360_kernel_gpu_address_to_virtual(address) : address;
+}
 bool ReadPhysical(uint32_t address, void* out, uint32_t size) {
-  return ReadSparseGuestMemory(r360_kernel_gpu_address_to_virtual(address & 0x1FFFFFFFu), out, size);
+  return ReadSparseGuestMemory(BufferAddress(address), out, size);
 }
 bool WritePhysical(uint32_t address, const void* data, uint32_t size) {
-  return WriteSparseGuestMemory(r360_kernel_gpu_address_to_virtual(address & 0x1FFFFFFFu), data, size);
+  return WriteSparseGuestMemory(BufferAddress(address), data, size);
 }
 uint32_t Swap32(uint32_t v) { return __builtin_bswap32(v); }
 

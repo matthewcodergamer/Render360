@@ -47,7 +47,11 @@ export async function createXenosWebGpuPlayPath(bootstrap,canvas){
     if(missing>.25)throw new Error(`${Math.round(missing*100)}% of the draws cannot be drawn with WebGPU here${reported.size?` (${[...reported][0]})`:''}`);
   };
   let frameMetrics={jsReplayMs:0,presentCpuMs:0};
-  device.lost.then(info=>{lost=info?.message||'device lost';});
+  // Frames the GPU has not finished. More than two would only add delay (and
+  // memory) when the GPU is what limits the frame rate.
+  let framesInFlight=0,wake=null;
+  const finished=()=>{framesInFlight=Math.max(0,framesInFlight-1);const w=wake;wake=null;w?.();};
+  device.lost.then(info=>{lost=info?.message||'device lost';const w=wake;wake=null;w?.();});
   e.r360_gpu_set_mode(1);
   e.r360_xenos_soft_set_rasterize?.(0);
   // Replays at least this often (loading screens can go long without swaps;
@@ -57,6 +61,8 @@ export async function createXenosWebGpuPlayPath(bootstrap,canvas){
     backend,
     get lost(){return lost;},
     slice(){if(!lost&&(e.r360_gpu_stream_words()>>>0)>maxPendingWords)backend.replay();},
+    // A promise while the GPU is too far behind for another frame.
+    throttle(){return lost||framesInFlight<=2?null:new Promise(resolve=>{wake=resolve;});},
     takeGpuTimestampMs(){return backend.takeGpuTimestampMs();},
     takeFrameMetrics(){const m=frameMetrics;frameMetrics={jsReplayMs:0,presentCpuMs:0};return m;},
     frame(){
@@ -77,6 +83,7 @@ export async function createXenosWebGpuPlayPath(bootstrap,canvas){
       canvas.style.display='block';
       const presented=backend.present(context,format);
       if(presented)canvas.dataset.render360Generation=String(++framesPresented);
+      framesInFlight++;device.queue.onSubmittedWorkDone().then(finished,finished);
       frameMetrics={jsReplayMs,presentCpuMs:performance.now()-presentStart};
       return presented;
     },
@@ -116,10 +123,12 @@ export function createTitleRenderer({bootstrap,config={},onMessage=null,createPa
     if(frame?.captured)presentTitleFrontbuffer(frame);
     return {presentCpuMs:(globalThis.performance?.now?.()??Date.now())-p0,jsReplayMs:0};
   };
-  return {
+  const renderer={
     ready,
+    get path(){return path;},
     get backend(){return path?'webgpu-xenos':'software';},
     onSlice(){path?.slice();},
+    throttle(){return path?.throttle?.()??null;},
     gpuTimestampMs(){return path?.takeGpuTimestampMs?.()??null;},
     onFrame(){
       if(path?.lost){
@@ -139,4 +148,6 @@ export function createTitleRenderer({bootstrap,config={},onMessage=null,createPa
     },
     destroy(){closed=true;drop();},
   };
+  globalThis.render360TitleRenderer=renderer; // diagnostics
+  return renderer;
 }

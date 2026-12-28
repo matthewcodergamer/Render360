@@ -122,6 +122,7 @@ uint64_t g_host_slice_deadline_ms = 0;  // 0 = no browser time slicing
 bool g_host_yield = false;
 uint32_t g_host_yields = 0;
 uint32_t g_host_idle_us = 0;
+uint64_t g_idle_from_ns = 0;  // when the wait the host is doing began
 // db16cyc spin hints (guest_fibers.h).
 uint32_t g_spin_hint = 0, g_spin_yield = 1, g_spin_streak = 0, g_spin_yields = 0;
 // The running guest thread left because it needs file bytes the host reads
@@ -622,6 +623,28 @@ bool GuestFiberSleepUntil(uint64_t deadline_ns) {
 #endif
 }
 
+// Leaves to the browser driver for `ns` of host time when the run is sliced
+// and the guest clock is the host's: true when unwinding (the caller,
+// GuestFiberIdle or GuestFiberHostYieldIfDue, is where it resumes). False for
+// waits not worth two stack switches.
+bool HostWaitsForGuest(uint64_t ns) {
+#if defined(R360_FIBER_SWITCHING) && !defined(R360_NATIVE)
+  constexpr uint64_t kMinHostWaitNs = 250000ull;
+  if (ns < kMinHostWaitNs || !g_host_slice_deadline_ms || GuestClockIsDeterministic() ||
+      !EnsureFiberMemory(g_fibers[g_current], false)) {
+    return false;
+  }
+  g_host_yield = true;
+  g_host_idle_us = uint32_t(ns / 1000u);
+  ++g_host_yields;
+  SwitchTo(g_current, kFiberReady, 4u);
+  return true;
+#else
+  (void)ns;
+  return false;
+#endif
+}
+
 // Nothing else can run before `deadline_ns`: the CPU idles. The guest clock
 // moves on (deterministic clock: skipped ahead; host clock: waited out) in
 // steps no longer than a vblank period, delivering the interrupts that fall
@@ -631,6 +654,22 @@ bool GuestFiberSleepUntil(uint64_t deadline_ns) {
 // guest's real-time needs (render360-perf-overlay.mjs headroom).
 uint64_t g_idle_ns = 0;
 bool GuestFiberIdle(uint64_t deadline_ns) {
+#if defined(R360_FIBER_SWITCHING)
+  if (g_rewinding) {
+    // Resumed: after the host waited (below), or after a switch that the
+    // interrupt delivery made.
+    g_rewinding = false;
+    g_force_fail = false;
+    r360_asyncify_stop_rewind();
+    if (g_idle_from_ns) {
+      const uint64_t resumed = GuestClockNanoseconds();
+      if (resumed > g_idle_from_ns) g_idle_ns += resumed - g_idle_from_ns;
+      g_idle_from_ns = 0;
+      DeliverGuestInterruptsNow();
+    }
+    return true;
+  }
+#endif
   if (!g_enabled || g_in_interrupt) return false;
   const uint64_t now = GuestClockNanoseconds();
   if (now >= deadline_ns) return true;
@@ -639,8 +678,20 @@ bool GuestFiberIdle(uint64_t deadline_ns) {
   for (const auto& fiber : g_fibers) {
     if (fiber.state == kFiberBlocked && fiber.wake_ns && fiber.wake_ns < until) until = fiber.wake_ns;
   }
+  const uint64_t interrupt = GuestNextInterruptNs();
+  if (interrupt <= now) {
+    DeliverGuestInterruptsNow();
+    return true;
+  }
+  if (interrupt < until) until = interrupt;
   constexpr uint64_t kMaxIdleStepNs = 4000000ull;  // 4 ms
   if (until > now + kMaxIdleStepNs) until = now + kMaxIdleStepNs;
+  if (until <= now) return true;
+  // In the page, the wait is the page's: it can paint, or rest.
+  if (HostWaitsForGuest(until - now)) {
+    g_idle_from_ns = now;
+    return true;  // unwinding; the value is not observed
+  }
   if (!GuestClockIdleUntil(until)) return false;
   g_idle_ns += until - now;
   DeliverGuestInterruptsNow();
@@ -655,26 +706,6 @@ constexpr uint32_t kSpinPollsBeforeIdle = 4;
 constexpr uint64_t kMaxSpinIdleNs = 1000000ull;
 void GuestSpinHint() { g_spin_hint = 1; }
 uint32_t GuestSpinHintFlagAddress() { return uint32_t(reinterpret_cast<uintptr_t>(&g_spin_hint)); }
-
-// Leaves to the browser driver for `ns` of host time when the run is sliced
-// and the guest clock is the host's: true when unwinding (resumes in
-// GuestFiberHostYieldIfDue).
-bool HostWaitsForGuest(uint64_t ns) {
-#if defined(R360_FIBER_SWITCHING) && !defined(R360_NATIVE)
-  if (!g_host_slice_deadline_ms || GuestClockIsDeterministic() ||
-      !EnsureFiberMemory(g_fibers[g_current], false)) {
-    return false;
-  }
-  g_host_yield = true;
-  g_host_idle_us = uint32_t(ns / 1000u);
-  ++g_host_yields;
-  SwitchTo(g_current, kFiberReady, 4u);
-  return true;
-#else
-  (void)ns;
-  return false;
-#endif
-}
 
 void GuestFiberHostYieldIfDue() {
   if (g_trace_from_instructions && HIRTotalInstructions() >= g_trace_from_instructions) {

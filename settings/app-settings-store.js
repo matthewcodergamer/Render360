@@ -16,8 +16,12 @@ const DEFAULTS=Object.freeze({
   performanceHud:true,
   controllerOpacity:0.14,
   controllerScale:1,
+  touchControls:'auto',
   gamepadEnabled:true,
+  mouseLook:true,
+  mouseSensitivity:1,
   audioEnabled:true,
+  audioVolume:1,
   audioLatency:'balanced',
   developerMode:false,
 });

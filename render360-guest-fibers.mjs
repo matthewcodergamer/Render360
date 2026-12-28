@@ -6,6 +6,7 @@
 // thread on its own C stack until the title's primary thread returns.
 
 import {PerfStats,createPerfOverlay} from './render360-perf-overlay.mjs';
+import {createTitleAudio,pauseTitleAudio,titleAudioStats} from './render360-audio.mjs';
 import {applyMemoryLimits,hasGuestAsyncIo,pendingGuestVfsRead} from './render360-guest-vfs.mjs';
 const pick=(bootstrap,name)=>bootstrap?.exports?.[name]??bootstrap?.exports?.[`_${name}`];
 
@@ -19,12 +20,23 @@ export function hasGuestFibers(bootstrap){
 // slices; a message is delivered at once. Every few turns still go through a
 // timer so timers and painting cannot be starved.
 function createHostTurn(){
-  if(typeof MessageChannel!=='function')return {turn:()=>new Promise(resolve=>setTimeout(resolve,0)),close(){}};
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  if(typeof MessageChannel!=='function')return {turn:()=>sleep(0),wait:us=>sleep(us/1000),close(){}};
   const {port1,port2}=new MessageChannel();
   let done=null,turns=0;
   port1.onmessage=()=>{const resolve=done;done=null;resolve?.();};
+  const message=()=>new Promise(resolve=>{done=resolve;port2.postMessage(0);});
+  const now=()=>globalThis.performance?.now?.()??Date.now();
   return {
-    turn:()=>new Promise(resolve=>{if(++turns%8===0)setTimeout(resolve,0);else{done=resolve;port2.postMessage(0);}}),
+    turn:()=>++turns%8===0?sleep(0):message(),
+    // Every guest thread sleeps for `us`: rest instead of polling the guest.
+    // Timers come late by a millisecond or more, so the end is timed with
+    // page turns.
+    async wait(us){
+      const until=now()+us/1000;turns=0;
+      if(us>=5500)await sleep(us/1000-1.5);else await message();
+      while(now()<until-.05)await message();
+    },
     close(){port1.onmessage=null;port1.close();port2.close();},
   };
 }
@@ -43,14 +55,15 @@ function createHostTurn(){
 // hostIo(pending) reads file bytes the host cannot supply synchronously
 // (render360-guest-vfs.mjs fetchPending). The guest thread that asked waits
 // in place and carries on once it resolves true.
-export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,sliceMs=0,onSlice=null,signal=null,yieldToHost=null,hostIo=null}={}){
+export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,sliceMs=0,onSlice=null,signal=null,yieldToHost=null,hostIo=null,resume=null}={}){
   if(!hasGuestFibers(bootstrap))return {result:callPrimary(),fibers:null};
   const e=bootstrap.exports;
   const restoreStack=e._emscripten_stack_restore;
   const baseStack=typeof e.emscripten_stack_get_current==='function'?(e.emscripten_stack_get_current()>>>0):0;
   const slicing=sliceMs>0&&typeof e.r360_fiber_set_host_slice==='function';
   const asyncIo=typeof hostIo==='function'&&hasGuestAsyncIo(bootstrap);
-  const host=yieldToHost?{turn:yieldToHost,close(){}}:createHostTurn();
+  const host=yieldToHost?{turn:yieldToHost,wait:yieldToHost,close(){}}:createHostTurn();
+  const takeIdle=typeof e.r360_fiber_take_idle_us==='function'?()=>e.r360_fiber_take_idle_us()>>>0:()=>0;
   const threadsStarted=()=>typeof e.r360_fiber_threads_started==='function'?e.r360_fiber_threads_started()>>>0:Math.max(0,(e.r360_fiber_count()>>>0)-1);
   e.r360_fiber_reset(1);
   if(asyncIo)e.r360_fiber_set_host_io(1);
@@ -76,7 +89,15 @@ export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,
           ++stats.slices;
           stats.threads=threadsStarted();
           if(onSlice)await onSlice(stats);
-          await host.turn();
+          const idle=takeIdle();
+          if(idle)await host.wait(idle);else await host.turn();
+          // Paused: the title's clocks stand still meanwhile.
+          const pausing=resume?.();
+          if(pausing){
+            const from=globalThis.performance?.now?.()??Date.now();
+            await pausing;
+            e.r360_guest_clock_skip_us?.(Math.min(0xFFFFFFFF,Math.round(((globalThis.performance?.now?.()??Date.now())-from)*1000))>>>0);
+          }
           if(signal?.aborted){stats.stopped='aborted';result=0;break;}
           e.r360_fiber_set_host_slice(sliceMs);
         }
@@ -108,17 +129,25 @@ export async function runWithGuestFibers(bootstrap,callPrimary,{maxSwitches=1e9,
   return {result,fibers:stats};
 }
 
-// Browser options for a continuous title run: ~25 ms host slices, Stop through
-// globalThis.render360GuestRun.stop() (aborts at the next slice), and a
-// progress line about twice a second.
-export function browserGuestRunOptions({bootstrap,onProgress=null,onFrame=null,onSlice=null,gpuTimestampMs=null,sliceMs=25}={}){
+// Browser options for a continuous title run: ~16 ms host slices, Stop and
+// pause through globalThis.render360GuestRun (.stop() aborts at the next
+// slice), sound, and a progress line about twice a second.
+export function browserGuestRunOptions({bootstrap,config=null,onProgress=null,onFrame=null,onSlice=null,gpuTimestampMs=null,throttle=null,sliceMs=16}={}){
   let lastFrames=-1;
   globalThis.render360GuestRun?.stop?.();
   const controller=new AbortController();
   const now=()=>globalThis.performance?.now?.()??Date.now();
   const started=now();
   let lastReport=0;
-  globalThis.render360GuestRun={stop:()=>controller.abort(),signal:controller.signal};
+  const audio=createTitleAudio(bootstrap);
+  let paused=null,unpause=null;
+  const run=globalThis.render360GuestRun={
+    signal:controller.signal,
+    get paused(){return !!paused;},
+    stop(){controller.abort();run.resume();audio.stop();},
+    pause(){if(paused||controller.signal.aborted)return;paused=new Promise(resolve=>{unpause=resolve;});pauseTitleAudio(true);},
+    resume(){if(!paused)return;paused=null;unpause();pauseTitleAudio(false);},
+  };
   const read=name=>{const f=bootstrap?.exports?.[name];return typeof f==='function'?(f()>>>0):0;};
   applyMemoryLimits(bootstrap);
   // System message boxes (XamShowMessageBoxUI) are answered by the player.
@@ -126,10 +155,13 @@ export function browserGuestRunOptions({bootstrap,onProgress=null,onFrame=null,o
   // Separate guest CPU, software rasterizer, WebGPU JS replay, GPU timestamps,
   // and synchronous page/present work; these are distinct measurements.
   const perf=new PerfStats();
-  const overlay=globalThis.document?createPerfOverlay():null;
+  globalThis.render360Perf=perf;
+  // The detailed measurements: shown in developer mode, or with the ` key.
+  const overlay=globalThis.document?createPerfOverlay(document,{visible:!!config?.developerMode}):null;
   let sliceExit=now(),lastSoftRenderUs=read('r360_xenos_soft_render_us'),lastOverlay=0,lastIoWaitMs=0;
-  return {guestSliceMs:sliceMs,signal:controller.signal,onGuestSlice:s=>{
+  return {guestSliceMs:sliceMs,signal:controller.signal,guestResume:()=>paused,onGuestSlice:s=>{
     const t=now();
+    audio.pump();
     const renderUs=read('r360_xenos_soft_render_us');
     const softRasterizerMs=((renderUs-lastSoftRenderUs)>>>0)/1000;lastSoftRenderUs=renderUs;
     pushGuestControllerState(bootstrap);
@@ -154,9 +186,11 @@ export function browserGuestRunOptions({bootstrap,onProgress=null,onFrame=null,o
     const gpuTimestamp=gpuTimestampMs?.();
     if(gpuTimestamp!==null&&gpuTimestamp!==undefined)perf.gpuTimestamp(t,gpuTimestamp);
     perf.record(t);
-    if(overlay&&t-lastOverlay>=1000){lastOverlay=t;overlay.update(perf.snapshot(t));}
-    globalThis.render360Perf=perf;
+    if(overlay&&t-lastOverlay>=1000){lastOverlay=t;overlay.update({...perf.snapshot(t),audio:titleAudioStats()});}
     sliceExit=now();
+    // The GPU is behind: the guest waits for it, as on the console.
+    const gpu=throttle?.();
+    if(gpu)return gpu.then(()=>{sliceExit=now();});
     if(t-lastReport<500)return;
     lastReport=t;
     const draws=read('r360_xenos_draws');
@@ -200,19 +234,29 @@ export function showGuestDialog(bootstrap,doc=globalThis.document){
 // XInput gamepad bits (XINPUT_GAMEPAD_*) for the Render360 controller keys.
 const XINPUT_BUTTONS={UP:0x1,DOWN:0x2,LEFT:0x4,RIGHT:0x8,START:0x10,BACK:0x20,LS:0x40,RS:0x80,LB:0x100,RB:0x200,A:0x1000,B:0x2000,X:0x4000,Y:0x8000};
 
-// Writes globalThis.render360GuestInput (page buttons, keyboard, gamepad via
-// the runtime's setKey/setAnalog) into the native XInput state for user 0.
+// Writes globalThis.render360GuestInput (runtime/game-input.js) into the
+// native XInput state: touch, keyboard, mouse and the first gamepad are user
+// 0, `pads` the gamepads of users 1 to 3.
+let extraPads=0;
 export function pushGuestControllerState(bootstrap,input=globalThis.render360GuestInput){
   const set=bootstrap?.exports?.r360_input_set_gamepad;
   if(typeof set!=='function')return false;
-  const keys=input?.keys??new Set();
-  let buttons=0;
-  for(const key of keys)buttons|=XINPUT_BUTTONS[key]??0;
-  const triggers=(keys.has('LT')?0xFF:0)|(keys.has('RT')?0xFF00:0);
-  const axis=v=>Math.max(-32768,Math.min(32767,Math.round((Number(v)||0)*32767)))&0xFFFF;
-  // Browser gamepad Y points down; XInput Y points up.
-  const left=axis(input?.lx)|(axis(-(input?.ly||0))<<16);
-  const right=axis(input?.rx)|(axis(-(input?.ry||0))<<16);
-  set(0,1,buttons,triggers,left>>>0,right>>>0);
+  const push=(user,pad)=>{
+    const keys=pad?.keys??new Set();
+    let buttons=0;
+    for(const key of keys)buttons|=XINPUT_BUTTONS[key]??0;
+    const trigger=(value,key)=>Math.max(0,Math.min(255,Math.round((Number(value)||0)*255)))||(keys.has(key)?0xFF:0);
+    const triggers=trigger(pad?.lt,'LT')|(trigger(pad?.rt,'RT')<<8);
+    const axis=v=>Math.max(-32768,Math.min(32767,Math.round((Number(v)||0)*32767)))&0xFFFF;
+    // Browser gamepad Y points down; XInput Y points up.
+    const left=axis(pad?.lx)|(axis(-(pad?.ly||0))<<16);
+    const right=axis(pad?.rx)|(axis(-(pad?.ry||0))<<16);
+    set(user,1,buttons,triggers,left>>>0,right>>>0);
+  };
+  push(0,input);
+  const pads=(input?.pads||[]).slice(0,3);
+  pads.forEach((pad,i)=>push(i+1,pad));
+  for(let i=pads.length;i<extraPads;i++)set(i+1,0,0,0,0,0);
+  extraPads=pads.length;
   return true;
 }

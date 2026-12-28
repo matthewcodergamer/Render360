@@ -331,7 +331,8 @@ uint32_t g_graphics_interrupt_user_data = 0;
 // The guest thread whose stack and KPCR graphics interrupts run on (Xenia's
 // "GPU VSync" host thread), kept suspended so the scheduler never runs it.
 uint32_t g_interrupt_thread = 0;
-uint64_t g_last_vblank_ms = 0;
+constexpr uint64_t kVblankPeriodNs = 16666667ull;
+uint64_t g_last_vblank_ns = 0;
 uint32_t g_interrupt_poll = 0;
 bool g_lock_waiters = false;  // a thread waits for a guest lock (WouldBlock reason 3)
 uint64_t g_last_retry_ms = 0;
@@ -418,8 +419,9 @@ struct InputPad {
   int16_t thumb_lx = 0, thumb_ly = 0, thumb_rx = 0, thumb_ry = 0;
   uint16_t vibration_left = 0, vibration_right = 0;
 };
-// Render360 exposes one controller (touch overlay or physical gamepad) as
-// user 0. The browser updates it through r360_input_set_gamepad.
+// User 0 always has a controller (touch overlay, keyboard and mouse, or the
+// first physical gamepad); further gamepads are users 1 to 3. The browser
+// updates them through r360_input_set_gamepad.
 std::array<InputPad, 4>& Input() {
   static std::array<InputPad, 4> pads = [] {
     std::array<InputPad, 4> initial{};
@@ -5941,7 +5943,7 @@ void PumpAudioClients() {
 // Guest-clock time at which this file next has something to deliver (the
 // next vblank): a spinning guest waits no longer than this in one step.
 uint64_t GuestNextInterruptNs() {
-  return g_graphics_interrupt_callback ? (g_last_vblank_ms + 16u) * 1000000ull : UINT64_MAX;
+  return g_graphics_interrupt_callback ? g_last_vblank_ns + kVblankPeriodNs : UINT64_MAX;
 }
 uint32_t GuestInterruptPollAddress() {
   return uint32_t(reinterpret_cast<uintptr_t>(&g_interrupt_poll));
@@ -6012,8 +6014,8 @@ void DeliverGuestInterruptsNow() {
   TitleGpuPump();
   uint32_t cpu_mask = 0;
   const uint32_t cp_interrupts = TitleGpuTakePendingInterrupts(&cpu_mask);
-  const uint64_t now = MonotonicMillis();
-  const bool vblank = now - g_last_vblank_ms >= 16u;
+  const uint64_t now = r360_guest_clock_ns();
+  const bool vblank = now - g_last_vblank_ns >= kVblankPeriodNs;
   if (!vblank && !cp_interrupts) return;
   if (!g_interrupt_thread) {
     const uint32_t native =
@@ -6046,7 +6048,10 @@ void DeliverGuestInterruptsNow() {
     }
   }
   if (vblank) {
-    g_last_vblank_ms = now;
+    // Keep to the 60 Hz beat when delivered late; skip the beats a stall
+    // missed.
+    g_last_vblank_ns += kVblankPeriodNs;
+    if (now - g_last_vblank_ns >= kVblankPeriodNs) g_last_vblank_ns = now;
     Wr8(pcr + 0x10Cu, 2u);  // GraphicsSystem::MarkVblank dispatches on CPU 2
     RunGuestInterrupt(g_graphics_interrupt_callback, 0u,
                       g_graphics_interrupt_user_data, stack_top, pcr);
@@ -6094,7 +6099,7 @@ void ResetExtendedKernelServices() {
   g_uptime_origin_ms = 0;
   g_graphics_interrupt_callback = g_graphics_interrupt_user_data = 0;
   g_interrupt_thread = 0;
-  g_last_vblank_ms = 0;
+  g_last_vblank_ns = 0;
   g_interrupt_poll = g_vblank_interrupts = g_cp_interrupts = 0;
   g_thread_waits.clear();
   g_thread_polls.clear();
@@ -6323,6 +6328,15 @@ uint32_t r360_xam_dialog_answer(uint32_t button) {
   }
   r360k::GuestFiberNoteProgress();
   return 1;
+}
+
+// The motor speeds the title last set (XamInputSetState): left (strong) in the
+// high half, right (weak) in the low half.
+R360_WASM_EXPORT("r360_input_vibration")
+uint32_t r360_input_vibration(uint32_t user_index) {
+  if (user_index >= 4) return 0;
+  const auto& pad = r360k::Input()[user_index];
+  return (uint32_t(pad.vibration_left) << 16) | pad.vibration_right;
 }
 
 R360_WASM_EXPORT("r360_input_set_gamepad")

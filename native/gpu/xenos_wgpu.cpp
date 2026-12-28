@@ -516,6 +516,8 @@ struct Target {
   uint32_t base = 0, guest_format = 0, msaa = 0, width = 0, height = 0;
   bool depth = false, initialized = false, is64bpp = false;
   uint32_t tile_width = 0, tile_height = 0, pitch_tiles = 0;
+  // EDRAM tiles before the pass's next target, and tile rows it owns.
+  uint32_t tile_limit = 0, owned_rows = 0;
   WGPUTexture texture = nullptr;
   WGPUTextureView view = nullptr;
   WGPUTextureFormat format = WGPUTextureFormat_Undefined;
@@ -571,6 +573,8 @@ class BackendImpl final : public Backend {
   WGPUBuffer scratch_ = nullptr;
   uint64_t scratch_size_ = 0;
   std::vector<WGPUBuffer> scratch_retired_;
+  std::vector<Target*> pass_targets_;  // of the open render pass
+  uint32_t pass_bottom_ = 0;           // lowest row its draws reached
   std::vector<Target*> tile_owner_ = std::vector<Target*>(EDRAM_TILES, nullptr);
   Texture* front_ = nullptr;
   uint32_t front_swizzle_ = 0x688;
@@ -1171,7 +1175,7 @@ class BackendImpl final : public Backend {
     const std::string key = kbuf;
     auto it = targets_.find(key);
     Target* old = it == targets_.end() ? nullptr : it->second.get();
-    if (old && (old->height >= height || old->height >= old->max_height)) return old;
+    if (old && old->height >= height) return old;
     auto t = std::make_unique<Target>();
     t->key = key;
     t->base = base;
@@ -1180,16 +1184,16 @@ class BackendImpl final : public Backend {
     t->msaa = msaa;
     t->format = depth ? DepthFormat(guest_format) : ColorFormat(guest_format);
     t->width = pitch;
-    // No target is taller than the rows of tiles EDRAM has at its pitch, and a
-    // new one is made that tall (within reason): depth contents cannot be
-    // copied into a taller texture.
+    // The viewport must lie inside the texture, and it can reach below the rows
+    // EDRAM has room for (titles that draw a frame in several tiles). A few
+    // fixed heights, because depth contents cannot be copied into a taller
+    // texture.
     const uint32_t sx = msaa >= 2 ? 2 : 1, sy = msaa >= 1 ? 2 : 1;
     t->is64bpp = !depth && Is64bpp(guest_format);
     t->tile_width = (t->is64bpp ? 40 : 80) / sx;
     t->tile_height = 16 / sy;
     t->pitch_tiles = (pitch + t->tile_width - 1) / t->tile_width;
-    t->max_height = std::min(std::max(1u, EDRAM_TILES / t->pitch_tiles) * t->tile_height, 8192u);
-    t->height = std::min(t->max_height, std::max(height, 1088u));
+    t->height = height <= 736u ? 736u : height <= 1088u ? 1088u : std::max(height, 2560u);
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.format = t->format;
     td.size = {t->width, t->height, 1};
@@ -1218,10 +1222,21 @@ class BackendImpl final : public Backend {
     return raw;
   }
 
+  // The render target owns the EDRAM tiles a draw can write: rows up to
+  // `height` pixels, but not those of the pass's other targets (Xenia
+  // RenderTargetCache::Update), however far below them the viewport reaches.
   void Own(Target* t, uint32_t height) {
-    const uint32_t rows = (std::min(height, t->height) + t->tile_height - 1) / t->tile_height;
-    for (uint32_t r = 0; r < rows; ++r)
-      for (uint32_t c = 0; c < t->pitch_tiles; ++c) tile_owner_[(t->base + r * t->pitch_tiles + c) % EDRAM_TILES] = t;
+    const uint32_t rows = std::min((std::min(height, t->height) + t->tile_height - 1) / t->tile_height,
+                                   (t->tile_limit + t->pitch_tiles - 1) / t->pitch_tiles);
+    if (rows <= t->owned_rows) return;  // since then no other target took any
+    const uint32_t end = std::min(rows * t->pitch_tiles, t->tile_limit);
+    for (uint32_t i = t->owned_rows * t->pitch_tiles; i < end; ++i) {
+      Target*& owner = tile_owner_[(t->base + i) % EDRAM_TILES];
+      if (owner == t) continue;
+      if (owner) owner->owned_rows = 0;
+      owner = t;
+    }
+    t->owned_rows = rows;
   }
 
   WGPURenderPassEncoder BeginPass() {
@@ -1267,9 +1282,16 @@ class BackendImpl final : public Backend {
     pass_h_ = UINT32_MAX;
     for (Target* t : used) {
       t->initialized = true;
-      Own(t, k.height);
+      t->tile_limit = EDRAM_TILES;
+      for (const Target* o : used) {
+        if (o == t) continue;
+        const uint32_t distance = (o->base - t->base + EDRAM_TILES) % EDRAM_TILES;
+        t->tile_limit = std::min(t->tile_limit, distance ? distance : uint32_t(EDRAM_TILES));
+      }
       pass_h_ = std::min(pass_h_, t->height);
     }
+    pass_targets_ = used;
+    pass_bottom_ = 0;
     pass_ = wgpuCommandEncoderBeginRenderPass(Encoder(), &pd);
     pass_state_ = {};
     ++stats_.render_passes;
@@ -1330,6 +1352,11 @@ class BackendImpl final : public Backend {
     const int64_t sx = std::min<int64_t>(p[7], W), sy = std::min<int64_t>(p[8], H);
     const int64_t sw = std::min<int64_t>(p[9], W - sx), sh = std::min<int64_t>(p[10], H - sy);
     if (vw <= 0 || vh <= 0 || sw <= 0 || sh <= 0) { ++stats_.skipped_draws; return; }
+    const uint32_t bottom = uint32_t(std::min(sy + sh, vy + vh));
+    if (bottom > pass_bottom_) {
+      pass_bottom_ = bottom;
+      for (Target* t : pass_targets_) Own(t, bottom);
+    }
     if (pass_state_.pipeline != entry.pipeline) {
       wgpuRenderPassEncoderSetPipeline(pass, entry.pipeline);
       pass_state_.pipeline = entry.pipeline;
@@ -1691,64 +1718,71 @@ class BackendImpl final : public Backend {
 
   void DumpEdram(const uint32_t* p) {
     const uint32_t base = p[0], row_length = p[1], rows = p[2], pitch = p[3];
-    std::vector<Target*> owners;
-    for (uint32_t r = 0; r < rows; ++r)
+    // Runs of tile rows with the same owners.
+    struct Run { uint32_t row, rows; std::vector<Target*> owners; };
+    std::vector<Run> runs;
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<Target*> owners;
       for (uint32_t c = 0; c < row_length; ++c) {
         Target* o = tile_owner_[(base + r * pitch + c) % EDRAM_TILES];
         if (o && std::find(owners.begin(), owners.end(), o) == owners.end()) owners.push_back(o);
       }
-    if (owners.empty()) return;
-    EndPass();
-    for (Target* t : owners) {
-      const uint32_t delta = (base - t->base + EDRAM_TILES) % EDRAM_TILES;
-      const uint32_t row0 = delta / t->pitch_tiles, col0 = delta % t->pitch_tiles;
-      const uint32_t x0 = col0 * t->tile_width, y0 = row0 * t->tile_height;
-      const int64_t width = std::min<int64_t>(int64_t(t->width) - x0, int64_t(std::max(row_length, 1u)) * t->tile_width);
-      const int64_t height = std::min<int64_t>(int64_t(t->height) - y0, int64_t(rows) * t->tile_height);
-      if (width <= 0 || height <= 0) continue;
-      WGPUComputePipeline pipeline = DumpPipeline(t->depth);
-      const uint32_t constants[12] = {t->base, t->pitch_tiles, t->msaa, t->guest_format, x0, y0, uint32_t(width),
-                                      uint32_t(height), t->is64bpp ? 1u : 0u,
-                                      DepthFormat(t->guest_format) == WGPUTextureFormat_Depth32FloatStencil8 ? 1u : 0u,
-                                      0, 0};
-      if (!uniforms_.Fits(sizeof(constants))) Submit();
-      const uint32_t offset = uniforms_.Push(constants, sizeof(constants));
-      std::vector<WGPUBindGroupEntry> e(2, WGPU_BIND_GROUP_ENTRY_INIT);
-      e[0].binding = 0; e[0].buffer = edram_; e[0].size = WGPU_WHOLE_SIZE;
-      e[1].binding = 1; e[1].buffer = uniforms_.buffer; e[1].offset = offset; e[1].size = 48;
-      std::vector<WGPUTextureView> views;
-      if (t->depth) {
-        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-        vd.aspect = WGPUTextureAspect_DepthOnly;
-        views.push_back(wgpuTextureCreateView(t->texture, &vd));
-        vd.aspect = WGPUTextureAspect_StencilOnly;
-        views.push_back(wgpuTextureCreateView(t->texture, &vd));
-        WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT, d3 = WGPU_BIND_GROUP_ENTRY_INIT;
-        d2.binding = 2; d2.textureView = views[0];
-        d3.binding = 3; d3.textureView = views[1];
-        e.push_back(d2);
-        e.push_back(d3);
-      } else {
-        WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT;
-        d2.binding = 2; d2.textureView = t->view;
-        e.push_back(d2);
-      }
-      WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-      gd.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
-      gd.entryCount = e.size();
-      gd.entries = e.data();
-      WGPUBindGroup group = wgpuDeviceCreateBindGroup(device_, &gd);
-      WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(Encoder(), &cpd);
-      wgpuComputePassEncoderSetPipeline(pass, pipeline);
-      wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
-      wgpuComputePassEncoderDispatchWorkgroups(pass, uint32_t((width + 7) / 8), uint32_t((height + 7) / 8), 1);
-      wgpuComputePassEncoderEnd(pass);
-      wgpuComputePassEncoderRelease(pass);
-      wgpuBindGroupRelease(group);
-      for (auto v : views) wgpuTextureViewRelease(v);
-      ++stats_.dumps;
+      if (!runs.empty() && runs.back().owners == owners) ++runs.back().rows;
+      else runs.push_back({r, 1, std::move(owners)});
     }
+    EndPass();
+    for (const Run& run : runs)
+      for (Target* t : run.owners) DumpTarget(t, (base + run.row * pitch) % EDRAM_TILES, row_length, run.rows);
+  }
+  void DumpTarget(Target* t, uint32_t base, uint32_t row_length, uint32_t rows) {
+    const uint32_t delta = (base - t->base + EDRAM_TILES) % EDRAM_TILES;
+    const uint32_t row0 = delta / t->pitch_tiles, col0 = delta % t->pitch_tiles;
+    const uint32_t x0 = col0 * t->tile_width, y0 = row0 * t->tile_height;
+    const int64_t width = std::min<int64_t>(int64_t(t->width) - x0, int64_t(std::max(row_length, 1u)) * t->tile_width);
+    const int64_t height = std::min<int64_t>(int64_t(t->height) - y0, int64_t(rows) * t->tile_height);
+    if (width <= 0 || height <= 0) return;
+    WGPUComputePipeline pipeline = DumpPipeline(t->depth);
+    const uint32_t constants[12] = {t->base, t->pitch_tiles, t->msaa, t->guest_format, x0, y0, uint32_t(width),
+                                    uint32_t(height), t->is64bpp ? 1u : 0u,
+                                    DepthFormat(t->guest_format) == WGPUTextureFormat_Depth32FloatStencil8 ? 1u : 0u,
+                                    0, 0};
+    if (!uniforms_.Fits(sizeof(constants))) Submit();
+    const uint32_t offset = uniforms_.Push(constants, sizeof(constants));
+    std::vector<WGPUBindGroupEntry> e(2, WGPU_BIND_GROUP_ENTRY_INIT);
+    e[0].binding = 0; e[0].buffer = edram_; e[0].size = WGPU_WHOLE_SIZE;
+    e[1].binding = 1; e[1].buffer = uniforms_.buffer; e[1].offset = offset; e[1].size = 48;
+    std::vector<WGPUTextureView> views;
+    if (t->depth) {
+      WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+      vd.aspect = WGPUTextureAspect_DepthOnly;
+      views.push_back(wgpuTextureCreateView(t->texture, &vd));
+      vd.aspect = WGPUTextureAspect_StencilOnly;
+      views.push_back(wgpuTextureCreateView(t->texture, &vd));
+      WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT, d3 = WGPU_BIND_GROUP_ENTRY_INIT;
+      d2.binding = 2; d2.textureView = views[0];
+      d3.binding = 3; d3.textureView = views[1];
+      e.push_back(d2);
+      e.push_back(d3);
+    } else {
+      WGPUBindGroupEntry d2 = WGPU_BIND_GROUP_ENTRY_INIT;
+      d2.binding = 2; d2.textureView = t->view;
+      e.push_back(d2);
+    }
+    WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    gd.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
+    gd.entryCount = e.size();
+    gd.entries = e.data();
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(device_, &gd);
+    WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(Encoder(), &cpd);
+    wgpuComputePassEncoderSetPipeline(pass, pipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, uint32_t((width + 7) / 8), uint32_t((height + 7) / 8), 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    wgpuBindGroupRelease(group);
+    for (auto v : views) wgpuTextureViewRelease(v);
+    ++stats_.dumps;
   }
 
   void Resolve(const uint32_t* p) {

@@ -84,7 +84,7 @@ export function ensureTitleWebGPUCanvas(){
   canvas=document.createElement('canvas');
   canvas.id='titleFrameWebGPUCanvas';
   canvas.setAttribute('aria-label','Render360 WebGPU Xbox 360 title framebuffer');
-  Object.assign(canvas.style,{position:'absolute',inset:'0',width:'100%',height:'100%',display:'none',zIndex:'4',pointerEvents:'none',background:'#000'});
+  Object.assign(canvas.style,{position:'absolute',inset:'0',width:'100%',height:'100%',display:'none',zIndex:'4',pointerEvents:'none',background:'#000',objectFit:'contain'});
   const gpu=document.getElementById('gpuCanvas');
   if(gpu?.parentNode)gpu.parentNode.insertBefore(canvas,gpu.nextSibling);
   else document.getElementById('app')?.prepend(canvas);

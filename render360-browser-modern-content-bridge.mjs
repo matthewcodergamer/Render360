@@ -29,7 +29,7 @@ async function guestRunOptions(bootstrap,onStage,config={}){
   activePresenter=renderer;
   await renderer.ready;
   return browserGuestRunOptions({bootstrap,config,onProgress:(message,extra)=>stage(onStage,'execute',message,extra),
-    onSlice:renderer.onSlice,gpuTimestampMs:renderer.gpuTimestampMs,onFrame:renderer.onFrame});
+    onSlice:renderer.onSlice,throttle:renderer.throttle,gpuTimestampMs:renderer.gpuTimestampMs,onFrame:renderer.onFrame});
 }
 async function getBootstrap(onStage=null){
   const wasCached=Boolean(globalThis.render360PpcRuntimeIdentity?.verified);

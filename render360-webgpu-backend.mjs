@@ -22,6 +22,7 @@ export const GPU_STREAM_TEXTURE_DESTROY=13;
 const PASSTHROUGH_VERTEX_SHADER=0x80000000;
 const PRE_SHADED_BYTES=4*1024*1024;
 const UNSET=0xFFFFFFFF;
+const TARGET_HEIGHTS=[736,1088,2560]; // the recorder's viewports end at 2560
 const EDRAM_TILES=2048,EDRAM_TILE_DWORDS=80*16;
 // xenos::IsColorRenderTargetFormat64bpp.
 const COLOR_64BPP=new Set([5,7,15]);
@@ -352,18 +353,18 @@ ${slots.map(i=>`  o.i${i} = xe_vertices[b + ${1+i}u];`).join('\n')}
   target(base,guestFormat,depth,pitch,height,msaa=0){
     const key=`${depth?'d':'c'}:${base}:${guestFormat}:${pitch}:${msaa}`;
     let t=this.targets.get(key);
-    if(t&&(t.height>=height||t.height>=t.maxHeight))return t;
+    if(t&&t.height>=height)return t;
     const format=depth?this.depthFormat(guestFormat):colorFormat(guestFormat);
-    // No target is taller than the rows of tiles EDRAM has at its pitch, and
-    // a new one is made that tall (within reason): depth contents cannot be
-    // copied into a taller texture.
+    // The viewport must lie inside the texture, and it can reach below the
+    // rows EDRAM has room for (titles that draw a frame in several tiles). A
+    // few fixed heights, because depth contents cannot be copied into a
+    // taller texture.
     const geometry=tileGeometry(pitch,msaa,!depth&&COLOR_64BPP.has(guestFormat));
-    const maxHeight=Math.min(Math.max(1,Math.floor(EDRAM_TILES/geometry.pitchTiles))*geometry.tileHeight,this.device.limits.maxTextureDimension2D);
-    const texture=this.device.createTexture({label:`Render360 EDRAM ${key}`,format,size:{width:pitch,height:Math.min(maxHeight,Math.max(height,1088))},
+    const texture=this.device.createTexture({label:`Render360 EDRAM ${key}`,format,size:{width:pitch,height:TARGET_HEIGHTS.find(h=>h>=height)??height},
       usage:TEXTURE_USAGE.RENDER_ATTACHMENT|TEXTURE_USAGE.TEXTURE_BINDING|TEXTURE_USAGE.COPY_SRC|TEXTURE_USAGE.COPY_DST});
     // A taller target replaces the old one; its contents are kept by copying.
     const fresh={key,base,guestFormat,depth,texture,view:texture.createView(),format,width:pitch,height:texture.height,initialized:false,
-      msaa,maxHeight,...geometry};
+      msaa,...geometry};
     if(t){
       this.endPass();
       if(!depth){
@@ -401,7 +402,11 @@ ${slots.map(i=>`  o.i${i} = xe_vertices[b + ${1+i}u];`).join('\n')}
       used.push(depth);
     }
     if(!used.length)return null;
-    for(const t of used){t.initialized=true;this.own(t,k.height);}
+    for(const t of used){
+      t.initialized=true;t.tileLimit=EDRAM_TILES;
+      for(const o of used)if(o!==t)t.tileLimit=Math.min(t.tileLimit,(o.base-t.base+EDRAM_TILES)%EDRAM_TILES||EDRAM_TILES);
+    }
+    this.passTargets=used;this.passBottom=0;
     this.passSize={width:used[0].width,height:Math.min(...used.map(t=>t.height))};
     this.pass=this.encoderForCommands().beginRenderPass(pass);
     this.passState={pipeline:null,groups:[]};
@@ -443,6 +448,8 @@ ${slots.map(i=>`  o.i${i} = xe_vertices[b + ${1+i}u];`).join('\n')}
     const vx=Math.min(p[1],W),vy=Math.min(p[2],H),vw=Math.min(p[3],W-vx),vh=Math.min(p[4],H-vy);
     const sx=Math.min(p[7],W),sy=Math.min(p[8],H),sw=Math.min(p[9],W-sx),sh=Math.min(p[10],H-sy);
     if(vw<=0||vh<=0||sw<=0||sh<=0){this.stats.skippedDraws++;return;}
+    const bottom=Math.min(sy+sh,vy+vh);
+    if(bottom>this.passBottom){this.passBottom=bottom;for(const t of this.passTargets)this.own(t,bottom);}
     let moved=false;
     for(let i=0;i<5;i++)if(this.constantOffsets[i]===UNSET){
       this.constantOffsets[i]=this.uniforms.push(this.constantData[i].subarray(0,this.constantWords[i]));moved=true;
@@ -665,10 +672,17 @@ ${slots.map(i=>`  o.i${i} = xe_vertices[b + ${1+i}u];`).join('\n')}
     return inPlace?{buffer:this.scratch,scale:1,base:0}:{buffer:this.scratch,scale:2,base:out};
   }
 
-  // The render target owns the EDRAM tiles it covers up to `height` pixels.
+  // The render target owns the EDRAM tiles a draw can write: rows up to
+  // `height` pixels, but not those of the pass's other targets (Xenia
+  // RenderTargetCache::Update), however far below them the viewport reaches.
   own(t,height){
-    const rows=Math.ceil(Math.min(height,t.height)/t.tileHeight);
-    for(let r=0;r<rows;r++)for(let c=0;c<t.pitchTiles;c++)this.tileOwner[(t.base+r*t.pitchTiles+c)%EDRAM_TILES]=t;
+    const rows=Math.min(Math.ceil(Math.min(height,t.height)/t.tileHeight),Math.ceil(t.tileLimit/t.pitchTiles));
+    if(rows<=(t.ownedRows||0))return; // since then no other target took any
+    for(let i=(t.ownedRows||0)*t.pitchTiles,n=Math.min(rows*t.pitchTiles,t.tileLimit);i<n;i++){
+      const at=(t.base+i)%EDRAM_TILES,before=this.tileOwner[at];
+      if(before!==t){if(before)before.ownedRows=0;this.tileOwner[at]=t;}
+    }
+    t.ownedRows=rows;
   }
 
   // Edram dump op (VulkanRenderTargetCache::DumpRenderTargets): the owners
@@ -676,32 +690,38 @@ ${slots.map(i=>`  o.i${i} = xe_vertices[b + ${1+i}u];`).join('\n')}
   // layout (edram.xesli XeEdramOffsetBytes).
   dumpEdram(p){
     const [base,rowLength,rows,pitch]=p;
-    const owners=new Set();
-    for(let r=0;r<rows;r++)for(let c=0;c<rowLength;c++){const o=this.tileOwner[(base+r*pitch+c)%EDRAM_TILES];if(o)owners.add(o);}
-    if(!owners.size)return;
-    this.endPass();
-    for(const t of owners){
-      const delta=(base-t.base+EDRAM_TILES)%EDRAM_TILES;
-      const row0=Math.floor(delta/t.pitchTiles),col0=delta%t.pitchTiles;
-      const x0=col0*t.tileWidth,y0=row0*t.tileHeight;
-      const width=Math.min(t.width-x0,Math.max(rowLength,1)*t.tileWidth),height=Math.min(t.height-y0,rows*t.tileHeight);
-      if(width<=0||height<=0)continue;
-      const pipeline=this.dumpPipeline(t.depth);
-      const constants=new Uint32Array([t.base,t.pitchTiles,t.msaa,t.guestFormat,x0,y0,width,height,t.is64bpp?1:0,
-        this.depthFormat(t.guestFormat)==='depth32float-stencil8'?1:0,0,0]);
-      if(!this.uniforms.fits([constants]))this.submit();
-      const offset=this.uniforms.push(constants);
-      const entries=[{binding:0,resource:{buffer:this.edram}},{binding:1,resource:{buffer:this.uniforms.buffer,offset,size:48}}];
-      if(t.depth){
-        entries.push({binding:2,resource:t.texture.createView({aspect:'depth-only'})},{binding:3,resource:t.texture.createView({aspect:'stencil-only'})});
-      }else entries.push({binding:2,resource:t.view});
-      const group=this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
-      const pass=this.encoderForCommands().beginComputePass({label:'Render360 EDRAM dump'});
-      pass.setPipeline(pipeline);pass.setBindGroup(0,group);
-      pass.dispatchWorkgroups(Math.ceil(width/8),Math.ceil(height/8));
-      pass.end();
-      this.stats.dumps++;
+    // Runs of tile rows with the same owners: [first row, rows, owners].
+    const runs=[];
+    for(let r=0;r<rows;r++){
+      const owners=[];
+      for(let c=0;c<rowLength;c++){const o=this.tileOwner[(base+r*pitch+c)%EDRAM_TILES];if(o&&!owners.includes(o))owners.push(o);}
+      const last=runs[runs.length-1];
+      if(last&&last[2].length===owners.length&&last[2].every((o,i)=>o===owners[i]))last[1]++;else runs.push([r,1,owners]);
     }
+    this.endPass();
+    for(const [row,count,owners] of runs)for(const t of owners)this.dumpTarget(t,(base+row*pitch)%EDRAM_TILES,rowLength,count);
+  }
+  dumpTarget(t,base,rowLength,rows){
+    const delta=(base-t.base+EDRAM_TILES)%EDRAM_TILES;
+    const row0=Math.floor(delta/t.pitchTiles),col0=delta%t.pitchTiles;
+    const x0=col0*t.tileWidth,y0=row0*t.tileHeight;
+    const width=Math.min(t.width-x0,Math.max(rowLength,1)*t.tileWidth),height=Math.min(t.height-y0,rows*t.tileHeight);
+    if(width<=0||height<=0)return;
+    const pipeline=this.dumpPipeline(t.depth);
+    const constants=new Uint32Array([t.base,t.pitchTiles,t.msaa,t.guestFormat,x0,y0,width,height,t.is64bpp?1:0,
+      this.depthFormat(t.guestFormat)==='depth32float-stencil8'?1:0,0,0]);
+    if(!this.uniforms.fits([constants]))this.submit();
+    const offset=this.uniforms.push(constants);
+    const entries=[{binding:0,resource:{buffer:this.edram}},{binding:1,resource:{buffer:this.uniforms.buffer,offset,size:48}}];
+    if(t.depth){
+      entries.push({binding:2,resource:t.texture.createView({aspect:'depth-only'})},{binding:3,resource:t.texture.createView({aspect:'stencil-only'})});
+    }else entries.push({binding:2,resource:t.view});
+    const group=this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
+    const pass=this.encoderForCommands().beginComputePass({label:'Render360 EDRAM dump'});
+    pass.setPipeline(pipeline);pass.setBindGroup(0,group);
+    pass.dispatchWorkgroups(Math.ceil(width/8),Math.ceil(height/8));
+    pass.end();
+    this.stats.dumps++;
   }
 
   dumpPipeline(depth){

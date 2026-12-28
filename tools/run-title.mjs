@@ -112,7 +112,10 @@ function saveFramePng(file){
 let zlibModule=null;
 // --gpu-capture M:SWAPS:FILE records the WebGPU backend command stream
 // (webgpu_backend.h) from M million instructions for SWAPS swaps to FILE
-// (game data: keep it out of the repository).
+// (game data: keep it out of the repository). The software renderer is off
+// meanwhile, as in the page: what it resolves to memory would be uploaded and
+// hide what the WebGPU backend gets wrong. With a FILE ending in .png the same
+// run saves the software renderer's frame at that swap instead, to compare.
 const gpuCapture={chunks:[],started:false,done:false,startSwaps:0};
 function sliceGpuCapture(x,m){
   const c=runArgs.gpuCapture;
@@ -120,6 +123,7 @@ function sliceGpuCapture(x,m){
   if(!gpuCapture.started){
     if(m<c.from)return;
     x.r360_gpu_shared_memory_clear();x.r360_gpu_stream_reset();x.r360_gpu_set_mode(process.env.R360_GPU_DEBUG?3:1);
+    if(!c.file.endsWith('.png'))x.r360_xenos_soft_set_rasterize?.(0);
     gpuCapture.started=true;gpuCapture.startSwaps=x.r360_title_gpu_vd_swap_calls?.()>>>0;return;
   }
   const words=x.r360_gpu_stream_words()>>>0;
@@ -128,12 +132,12 @@ function sliceGpuCapture(x,m){
   // Count swap ops recorded so far.
   let swaps=0;for(const b of gpuCapture.chunks){const w=new Uint32Array(b.buffer,b.byteOffset,b.byteLength/4);for(let i=0;i<w.length;i+=1+(w[i]>>>8))if((w[i]&0xFF)===6)swaps++;}
   if(swaps>=c.swaps){
-    x.r360_gpu_set_mode(0);gpuCapture.done=true;
+    x.r360_gpu_set_mode(0);x.r360_xenos_soft_set_rasterize?.(1);gpuCapture.done=true;
+    if(c.file.endsWith('.png')){process.stderr.write(`software frame ${JSON.stringify(saveFramePng(c.file))}\n`);return;}
     fs.writeFileSync(c.file,Buffer.concat(gpuCapture.chunks));
     const info={swaps,minstr:m,draws:x.r360_gpu_draw_stat(0)>>>0,skips:[1,2,3,4,5].map(i=>x.r360_gpu_draw_stat(i)>>>0),
       uploadedKiB:x.r360_gpu_shared_memory_uploaded_kb()>>>0};
     process.stderr.write(`gpu capture ${c.file}: ${JSON.stringify(info)}\n`);
-    if(frontbufferModule)info.frame=saveFramePng(c.file+'.png');
     fs.writeFileSync(c.file+'.json',JSON.stringify(info));
   }
 }
@@ -196,7 +200,7 @@ function slicePressAndFrames(x){
   }
   if(runArgs.frameWarmup!==undefined&&runArgs.frameAt){
     const on=runArgs.frameAt.at.some(at=>m>=at-runArgs.frameWarmup&&m<at)?1:0;
-    if(on!==runArgs.warm){runArgs.warm=on;x.r360_xenos_soft_set_rasterize?.(on);}
+    if(on!==runArgs.warm&&(!gpuCapture.started||runArgs.gpuCapture.file.endsWith('.png'))){runArgs.warm=on;x.r360_xenos_soft_set_rasterize?.(on);}
   }
   if(runArgs.press||runArgs.stick){
     let buttons=0,lx=0,ly=0;

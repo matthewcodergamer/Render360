@@ -97,6 +97,10 @@ struct WebGpuRenderTargetsKey {
 // the CPU after its index data (rectangle lists, webgpu_draws.cpp).
 constexpr uint32_t kPassthroughVertexShader = 0x80000000u;
 
+// In a constant block's word count: the block is the previous draw's, and is
+// not repeated in the stream.
+constexpr uint32_t kSameConstants = 0x80000000u;
+
 struct WebGpuDrawHeader {
   uint32_t pipeline;
   uint32_t viewport[4];  // x, y, width, height (pixels)

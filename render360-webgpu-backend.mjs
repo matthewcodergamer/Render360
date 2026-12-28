@@ -17,6 +17,11 @@ export const GPU_STREAM_RESOLVE=11;
 export const GPU_STREAM_CLEAR=12;
 export const GPU_STREAM_TEXTURE_DESTROY=13;
 
+// Pipeline vertex shader id of a pass-through vertex shader (low bits: the
+// interpolator count; webgpu_backend.h kPassthroughVertexShader).
+const PASSTHROUGH_VERTEX_SHADER=0x80000000;
+const PRE_SHADED_BYTES=4*1024*1024;
+const UNSET=0xFFFFFFFF;
 const EDRAM_TILES=2048,EDRAM_TILE_DWORDS=80*16;
 // xenos::IsColorRenderTargetFormat64bpp.
 const COLOR_64BPP=new Set([5,7,15]);
@@ -57,7 +62,9 @@ export class XenosWebGpuBackend{
       usage:BUFFER_USAGE.COPY_SRC|BUFFER_USAGE.COPY_DST});
     this.stagingOffset=0;
     this.encoder=null;
-    this.timestampQueries=!!device.features?.has?.('timestamp-query');
+    // GPUCommandEncoder.writeTimestamp left the standard: browsers have the
+    // timestamp-query feature without it, and calling it ended the renderer.
+    this.timestampQueries=!!device.features?.has?.('timestamp-query')&&typeof globalThis.GPUCommandEncoder?.prototype?.writeTimestamp==='function';
     this.timestampState=null;
     this.gpuTimestampMs=null;
     this.replayCpuMs=0;
@@ -80,6 +87,11 @@ export class XenosWebGpuBackend{
     this.textures=new Map();     // stream texture id -> {texture, views, format}
     this.samplers=new Map();     // packed sampler parameters -> GPUSampler
     this.textureGroups=new Map();// bind groups of groups 2 / 3 by contents
+    this.textureEpoch=0;         // raised when any of them may be stale
+    // The current constant blocks and where the uniform ring has them (UNSET:
+    // not since the last submit).
+    this.constantData=Array.from({length:5},()=>new Uint32Array(1024));
+    this.constantWords=[0,0,0,0,0];this.constantOffsets=new Uint32Array(5).fill(UNSET);
     this.scratch=null;this.scratchRetired=[];
     // Xenia's EDRAM buffer (render target dumps for resolves) and the host
     // render target owning each tile (RenderTargetCache ownership).
@@ -117,7 +129,7 @@ export class XenosWebGpuBackend{
 
   submit(){
     this.endPass();
-    this.uniforms.flush();this.indices.flush();
+    this.uniforms.flush();this.indices.flush();this.preShaded?.flush();this.constantOffsets.fill(UNSET);
     if(this.encoder){
       const timing=this.timestampState;
       if(timing){
@@ -198,7 +210,10 @@ export class XenosWebGpuBackend{
     const id=p[0],d=parsePipelineDescription(p.subarray(1));
     const entry={description:d};
     try{
-      const vs=this.shaders.get(d.vertexShader),ps=d.pixelShader?this.shaders.get(d.pixelShader):null;
+      const ps=d.pixelShader?this.shaders.get(d.pixelShader):null;
+      entry.passthrough=d.vertexShader>=PASSTHROUGH_VERTEX_SHADER;
+      const vs=entry.passthrough?this.passthroughVertexShader(d.vertexShader&0xFF,ps):this.shaders.get(d.vertexShader);
+      if(entry.passthrough)entry.vertexBytes=16*(1+(d.vertexShader&0xFF));
       if(!vs?.module)throw new Error(`vertex shader ${d.vertexShader}: ${vs?.error||'missing'}`);
       if(d.pixelShader&&!ps?.module)throw new Error(`pixel shader ${d.pixelShader}: ${ps?.error||'missing'}`);
       // Bind groups (Xenia's descriptor sets): 0 shared memory, 1 constant
@@ -235,6 +250,36 @@ export class XenosWebGpuBackend{
       this.stats.pipelines++;
     }catch(error){entry.error=String(error?.message||error);this.stats.pipelineFailures++;}
     this.pipelines.set(id,entry);
+  }
+
+  // Rectangle lists: WebGPU has no geometry shaders, so the core shades their
+  // vertices and the draw carries host clip-space positions and
+  // interpolators, `count` of them per vertex.
+  passthroughVertexShader(count,ps){
+    const inputs=new Map();
+    for(const m of (ps?.wgsl||'').matchAll(/@location\((\d+)\)\s*(@interpolate\([^)]*\))?\s*\w+\s*:\s*vec4<f32>/g)){
+      if(!inputs.has(+m[1]))inputs.set(+m[1],m[2]||'');
+    }
+    const slots=Array.from({length:count},(_,i)=>i),key=`${count}:${slots.map(i=>inputs.get(i)||'').join(';')}`;
+    this.passthroughShaders??=new Map();
+    let shader=this.passthroughShaders.get(key);
+    if(shader)return shader;
+    const wgsl=`@group(2) @binding(0) var<storage, read> xe_vertices: array<vec4<f32>>;
+struct Out {
+  @builtin(position) position: vec4<f32>,
+${slots.map(i=>`  @location(${i}) ${inputs.get(i)||''} i${i}: vec4<f32>,`).join('\n')}
+}
+@vertex fn main(@builtin(vertex_index) v: u32) -> Out {
+  let b = v * ${1+count}u;
+  var o: Out;
+  o.position = xe_vertices[b];
+${slots.map(i=>`  o.i${i} = xe_vertices[b + ${1+i}u];`).join('\n')}
+  return o;
+}`;
+    shader={id:PASSTHROUGH_VERTEX_SHADER+count,stage:0,textures:[],samplers:[],wgsl,bindings:parseWgslBindings(wgsl),
+      module:this.device.createShaderModule({label:'Render360 pass-through vertex shader',code:wgsl})};
+    this.passthroughShaders.set(key,shader);
+    return shader;
   }
 
   depthFormat(guest){
@@ -307,17 +352,26 @@ export class XenosWebGpuBackend{
   target(base,guestFormat,depth,pitch,height,msaa=0){
     const key=`${depth?'d':'c'}:${base}:${guestFormat}:${pitch}:${msaa}`;
     let t=this.targets.get(key);
-    if(t&&t.height>=height)return t;
+    if(t&&(t.height>=height||t.height>=t.maxHeight))return t;
     const format=depth?this.depthFormat(guestFormat):colorFormat(guestFormat);
-    const texture=this.device.createTexture({label:`Render360 EDRAM ${key}`,format,size:{width:pitch,height:Math.max(height,t?.height||0,720)},
+    // No target is taller than the rows of tiles EDRAM has at its pitch, and
+    // a new one is made that tall (within reason): depth contents cannot be
+    // copied into a taller texture.
+    const geometry=tileGeometry(pitch,msaa,!depth&&COLOR_64BPP.has(guestFormat));
+    const maxHeight=Math.min(Math.max(1,Math.floor(EDRAM_TILES/geometry.pitchTiles))*geometry.tileHeight,this.device.limits.maxTextureDimension2D);
+    const texture=this.device.createTexture({label:`Render360 EDRAM ${key}`,format,size:{width:pitch,height:Math.min(maxHeight,Math.max(height,1088))},
       usage:TEXTURE_USAGE.RENDER_ATTACHMENT|TEXTURE_USAGE.TEXTURE_BINDING|TEXTURE_USAGE.COPY_SRC|TEXTURE_USAGE.COPY_DST});
     // A taller target replaces the old one; its contents are kept by copying.
     const fresh={key,base,guestFormat,depth,texture,view:texture.createView(),format,width:pitch,height:texture.height,initialized:false,
-      msaa,...tileGeometry(pitch,msaa,!depth&&COLOR_64BPP.has(guestFormat))};
+      msaa,maxHeight,...geometry};
     if(t){
       this.endPass();
-      this.encoderForCommands().copyTextureToTexture({texture:t.texture},{texture},{width:t.width,height:t.height});
-      fresh.initialized=t.initialized;t.texture.destroy();
+      if(!depth){
+        this.encoderForCommands().copyTextureToTexture({texture:t.texture},{texture},{width:t.width,height:t.height});
+        fresh.initialized=t.initialized;
+      }
+      this.submit();t.texture.destroy();
+      for(let i=0;i<EDRAM_TILES;i++)if(this.tileOwner[i]===t)this.tileOwner[i]=fresh;
     }
     this.targets.set(key,fresh);
     this.stats.targetsCreated++;
@@ -361,56 +415,86 @@ export class XenosWebGpuBackend{
 
   // Draw op: header, system / float / bool-loop / fetch constants, indices.
   draw(p){
-    const h=parseDrawHeader(p);
-    if(this.drawLimit!==undefined&&this.stats.draws>=this.drawLimit){this.stats.skippedDraws++;return;}
-    const entry=this.pipelines.get(h.pipeline);
-    if(!entry?.pipeline){this.stats.skippedDraws++;return;}
+    // Constant blocks first: a later draw may refer to them even if this one
+    // is skipped.
     let o=DRAW_HEADER_WORDS;
-    const constants=[h.systemWords,h.floatVertexWords,h.floatPixelWords,h.boolLoopWords,h.fetchWords].map(n=>{const c=p.subarray(o,o+n);o+=n;return c;});
-    const bindingWords=p.subarray(o,o+h.bindingWords);o+=h.bindingWords;
-    const indexWords=h.indexFormat===2?h.vertexCount:h.indexFormat===1?(h.vertexCount+1)>>>1:0;
-    const indexData=p.subarray(o,o+indexWords);
+    for(let i=0;i<5;i++){
+      const n=p[16+i];
+      if(n&SAME_CONSTANTS)continue;
+      this.constantData[i].set(p.subarray(o,o+n));this.constantWords[i]=n;this.constantOffsets[i]=UNSET;o+=n;
+    }
+    if(this.drawLimit!==undefined&&this.stats.draws>=this.drawLimit){this.stats.skippedDraws++;return;}
+    const entry=this.pipelines.get(p[0]);
+    if(!entry?.pipeline){this.stats.skippedDraws++;return;}
+    const indexFormat=p[21],vertexCount=p[22],bindingAt=o;
+    o+=p[25];
+    const indexBytes=indexFormat===2?vertexCount*4:indexFormat===1?vertexCount*2:0,indexAt=o;
+    o+=(indexBytes+3)>>>2;
+    // Vertices the core shaded (rectangle lists).
+    const vertices=entry.passthrough?p.subarray(o,o+vertexCount*entry.vertexBytes/4):null;
+    if(vertices&&(vertices.byteLength!==vertexCount*entry.vertexBytes||vertices.byteLength>PRE_SHADED_BYTES)){this.stats.skippedDraws++;return;}
     // Constants and indices are written before the pass using them is
-    // submitted (both rings flush on submit).
-    if(!this.uniforms.fits(constants)||!this.indices.fits(indexData.byteLength))this.submit();
+    // submitted (the rings flush on submit).
+    if(!this.uniforms.fitsWords(this.constantWords)||!this.indices.fits(indexBytes)||
+      (vertices&&!this.preShadedRing().fits(vertices.byteLength)))this.submit();
     const pass=this.beginPass();
     if(!pass){this.stats.skippedDraws++;return;}
-    const offsets=constants.map(c=>this.uniforms.push(c));
-    const W=this.passSize.width,H=this.passSize.height;
-    const vx=Math.max(0,Math.min(h.viewport[0],W)),vy=Math.max(0,Math.min(h.viewport[1],H));
-    const vw=Math.min(h.viewport[2],W-vx),vh=Math.min(h.viewport[3],H-vy);
-    const sx=Math.min(h.scissor[0],W),sy=Math.min(h.scissor[1],H);
-    const sw=Math.min(h.scissor[2],W-sx),sh=Math.min(h.scissor[3],H-sy);
+    const s=this.passState,W=this.passSize.width,H=this.passSize.height;
+    const vx=Math.min(p[1],W),vy=Math.min(p[2],H),vw=Math.min(p[3],W-vx),vh=Math.min(p[4],H-vy);
+    const sx=Math.min(p[7],W),sy=Math.min(p[8],H),sw=Math.min(p[9],W-sx),sh=Math.min(p[10],H-sy);
     if(vw<=0||vh<=0||sw<=0||sh<=0){this.stats.skippedDraws++;return;}
-    const s=this.passState;
+    let moved=false;
+    for(let i=0;i<5;i++)if(this.constantOffsets[i]===UNSET){
+      this.constantOffsets[i]=this.uniforms.push(this.constantData[i].subarray(0,this.constantWords[i]));moved=true;
+    }
     if(s.pipeline!==entry.pipeline){pass.setPipeline(entry.pipeline);s.pipeline=entry.pipeline;}
-    const textureGroups=this.textureBindGroups(entry,bindingWords);
-    for(let g=0;g<4;g++){
-      const group=g>=2?textureGroups[g-2]:entry.layouts[g].group;
-      if(g===1)pass.setBindGroup(1,group,offsets);
-      else if(s.groups[g]!==group){pass.setBindGroup(g,group);s.groups[g]=group;}
+    const textureGroups=this.textureBindGroups(entry,p,bindingAt);
+    let vertexGroup=textureGroups[0];
+    if(vertices){
+      const offset=this.preShaded.push(new Uint8Array(vertices.buffer,vertices.byteOffset,vertices.byteLength));
+      vertexGroup=this.device.createBindGroup({layout:entry.layouts[2].layout,
+        entries:[{binding:0,resource:{buffer:this.preShaded.buffer,offset,size:vertices.byteLength}}]});
     }
-    let z0=Math.max(0,Math.min(1,h.depthRange[0])),z1=Math.max(0,Math.min(1,h.depthRange[1]));
-    if(z0>z1)[z0,z1]=[z1,z0];
-    pass.setViewport(vx,vy,vw,vh,z0,z1);
-    pass.setScissorRect(sx,sy,sw,sh);
-    pass.setStencilReference(h.stencilReference);
-    pass.setBlendConstant({r:h.blendConstant[0],g:h.blendConstant[1],b:h.blendConstant[2],a:h.blendConstant[3]});
-    if(h.indexFormat){
-      const bytes=new Uint8Array(indexData.buffer,indexData.byteOffset,h.indexFormat===2?h.vertexCount*4:h.vertexCount*2);
-      const offset=this.indices.push(bytes);
-      pass.setIndexBuffer(this.indices.buffer,h.indexFormat===2?'uint32':'uint16',offset,bytes.byteLength);
-      pass.drawIndexed(h.vertexCount);
-    }else{
-      pass.draw(h.vertexCount);
+    const groups=s.groups,constants=entry.layouts[1].group;
+    if(groups[0]!==entry.layouts[0].group)pass.setBindGroup(0,groups[0]=entry.layouts[0].group);
+    if(moved||groups[1]!==constants)pass.setBindGroup(1,groups[1]=constants,this.constantOffsets,0,5);
+    if(groups[2]!==vertexGroup)pass.setBindGroup(2,groups[2]=vertexGroup);
+    if(groups[3]!==textureGroups[1])pass.setBindGroup(3,groups[3]=textureGroups[1]);
+    // Fixed state the last draw of this pass already set is left alone.
+    const state=s.state;
+    if(!state||!sameWords(state,p,1,15)){
+      const f=new Float32Array(p.buffer,p.byteOffset,DRAW_HEADER_WORDS);
+      let z0=Math.max(0,Math.min(1,f[5])),z1=Math.max(0,Math.min(1,f[6]));
+      if(z0>z1)[z0,z1]=[z1,z0];
+      pass.setViewport(vx,vy,vw,vh,z0,z1);
+      pass.setScissorRect(sx,sy,sw,sh);
+      pass.setStencilReference(p[11]);
+      pass.setBlendConstant({r:f[12],g:f[13],b:f[14],a:f[15]});
+      s.state=p.slice(0,16);
     }
+    if(indexFormat){
+      const words=p.subarray(indexAt,indexAt+((indexBytes+3)>>>2));
+      const offset=this.indices.push(new Uint8Array(words.buffer,words.byteOffset,indexBytes));
+      const format=indexFormat===2?'uint32':'uint16';
+      // One binding of the whole ring per format; draws start inside it.
+      if(s.indexFormat!==format){pass.setIndexBuffer(this.indices.buffer,format);s.indexFormat=format;}
+      pass.drawIndexed(vertexCount,1,offset/(indexFormat===2?4:2));
+    }else pass.draw(vertexCount);
     this.stats.draws++;
+  }
+
+  preShadedRing(){
+    return this.preShaded??=new XenosRing(this.device,'Render360 shaded vertices',BUFFER_USAGE.STORAGE,PRE_SHADED_BYTES,
+      this.device.limits.minStorageBufferOffsetAlignment||256);
   }
 
   // Bind groups 2 (vertex) and 3 (pixel) of a draw: its textures (by
   // stream id, 0 for Xenia's null texture) and samplers.
-  textureBindGroups(entry,words){
-    const out=[];let o=0;
+  textureBindGroups(entry,words,o){
+    // Most draws of a pipeline use the textures of its last one.
+    const last=entry.lastTextures;
+    if(last&&last.epoch===this.textureEpoch&&sameBindings(last.ids,words,o))return last.groups;
+    const out=[],start=o;
     for(let g=2;g<4;g++){
       const shader=this.shaders.get(g===2?entry.description.vertexShader:entry.description.pixelShader);
       const layout=entry.layouts[g];
@@ -419,7 +503,7 @@ export class XenosWebGpuBackend{
       const key=`${layout.key}|${ids.join(',')}`;
       let group=this.textureGroups.get(key);
       if(!group){
-        if(this.textureGroups.size>4096)this.textureGroups.clear();
+        if(this.textureGroups.size>4096){this.textureGroups.clear();this.textureEpoch++;}
         group=this.device.createBindGroup({layout:layout.layout,entries:layout.entries.map(e=>{
           if(e.texture){
             const t=e.binding<n?this.textures.get(ids[e.binding]):null;
@@ -434,6 +518,7 @@ export class XenosWebGpuBackend{
       }
       out.push(group);
     }
+    entry.lastTextures={epoch:this.textureEpoch,ids:words.slice(start,o),groups:out};
     return out;
   }
 
@@ -496,7 +581,7 @@ export class XenosWebGpuBackend{
     else if(dimension===2)views.cube=texture.createView({dimension:'cube'});
     else views['2d-array']=texture.createView({dimension:'2d-array'});
     this.textures.set(id,{id,texture,views,format,dimension,width,height});
-    this.textureGroups.clear();
+    this.textureGroups.clear();this.textureEpoch++;
     this.stats.textures++;
   }
 
@@ -509,7 +594,7 @@ export class XenosWebGpuBackend{
     if(this.frontTexture===t)this.frontTexture=null;
     t.texture.destroy();
     this.textures.delete(id);
-    this.textureGroups.clear();
+    this.textureGroups.clear();this.textureEpoch++;
     this.stats.texturesDestroyed=(this.stats.texturesDestroyed||0)+1;
   }
 
@@ -840,15 +925,13 @@ function parseRenderTargets(w){
     colorFormat:Array.from(w.subarray(7,11)),depthBase:w[11],depthFormat:w[12]};
 }
 
-const DRAW_HEADER_WORDS=26;
-function parseDrawHeader(w){
-  const f=new Float32Array(w.buffer,w.byteOffset,DRAW_HEADER_WORDS);
-  return {pipeline:w[0],viewport:Array.from(w.subarray(1,5)),depthRange:[f[5],f[6]],scissor:Array.from(w.subarray(7,11)),
-    stencilReference:w[11],blendConstant:[f[12],f[13],f[14],f[15]],systemWords:w[16],floatVertexWords:w[17],
-    floatPixelWords:w[18],boolLoopWords:w[19],fetchWords:w[20],indexFormat:w[21],vertexCount:w[22],
-    vertexTextureMask:w[23],pixelTextureMask:w[24],bindingWords:w[25]};
-}
-
+// WebGpuDrawHeader (webgpu_backend.h): 0 pipeline, 1-4 viewport, 5-6 depth
+// range, 7-10 scissor, 11 stencil reference, 12-15 blend constant, 16-20
+// constant block words, 21 index format, 22 vertex count, 23-24 texture
+// masks, 25 binding words.
+const DRAW_HEADER_WORDS=26,SAME_CONSTANTS=0x80000000;
+function sameBindings(ids,words,at){for(let i=0;i<ids.length;i++)if(ids[i]!==words[at+i])return false;return true;}
+function sameWords(a,b,from,to){for(let i=from;i<=to;i++)if(a[i]!==b[i])return false;return true;}
 // Resource declarations of Naga's WGSL: group, binding, kind and type.
 export function parseWgslBindings(wgsl){
   const out=[];
@@ -903,6 +986,11 @@ class XenosUniformRing extends XenosRing{
   }
   fits(constants){
     let total=0;for(const c of constants)total+=(c.byteLength+this.align-1)&~(this.align-1);
+    return this.offset+total<=this.limit;
+  }
+  // Every constant block of a draw, wherever it is now.
+  fitsWords(counts){
+    let total=0;for(const n of counts)total+=(n*4+this.align-1)&~(this.align-1);
     return this.offset+total<=this.limit;
   }
   push(words){return super.push(new Uint8Array(words.buffer,words.byteOffset,words.byteLength));}

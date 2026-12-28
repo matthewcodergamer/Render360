@@ -83,6 +83,7 @@ if [ -n "$LLVM_INCLUDE" ] && [ -d "$LLVM_INCLUDE" ]; then
 fi
 
 source "$ROOT/xenia-ppc-sources.sh"
+COMMON_C=("${XMA_C_FLAGS[@]}" "${COMMON_C[@]}")
 
 classify_failure() {
   local log="$1"

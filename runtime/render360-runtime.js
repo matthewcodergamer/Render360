@@ -85,7 +85,7 @@ export class Render360Runtime extends EventTarget{
     this.emit('bootStage',{stage:'launch',message:`Starting ${game.name}…`,type,fileName:file.name||'',fileSize:file.size||0,titleId:game.titleId||0,mediaId:game.mediaId||0});
     try{
       let result;
-      if(type==='iso'){const {runModernXboxIso}=await isoBridge();result=await runModernXboxIso(file);}
+      if(type==='iso'){const {runModernXboxIso}=await isoBridge();result=await runModernXboxIso(file,launchConfig);}
       else if(['xex','live','pirs','con'].includes(type)){const {runModernXboxContent}=await contentBridge();result=await runModernXboxContent({core:this.core,file,type,config:launchConfig,onStage:event=>{this.emit('bootStage',event);if(event.stage==='blocked')this.emit('runtimeBlocker',event);}});}
       else if(['7z','zip','rar','gz','tar'].includes(type))throw new Error(`${file?.name||'This file'} is a .${type} archive. Extract it first, then add the ISO, XEX or Xbox package (CON/LIVE/PIRS) inside it.`);
       else throw new Error(`${type.toUpperCase()} is not a runnable Render360 source type`);

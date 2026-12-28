@@ -39,6 +39,7 @@ constexpr uint64_t STAGING_BYTES = 16ull * 1024 * 1024;
 constexpr uint32_t CONSTANT_WINDOW = 4096;
 constexpr uint32_t DRAW_HEADER_WORDS = 26;
 constexpr uint32_t kPassthroughVertexShader = 0x80000000u;  // webgpu_backend.h
+constexpr uint32_t kSameConstants = 0x80000000u;            // webgpu_backend.h
 
 WGPUStringView S(const char* s) { return WGPUStringView{s, s ? std::strlen(s) : 0}; }
 WGPUStringView S(const std::string& s) { return WGPUStringView{s.data(), s.size()}; }
@@ -1170,7 +1171,7 @@ class BackendImpl final : public Backend {
     const std::string key = kbuf;
     auto it = targets_.find(key);
     Target* old = it == targets_.end() ? nullptr : it->second.get();
-    if (old && old->height >= height) return old;
+    if (old && (old->height >= height || old->height >= old->max_height)) return old;
     auto t = std::make_unique<Target>();
     t->key = key;
     t->base = base;
@@ -1179,7 +1180,16 @@ class BackendImpl final : public Backend {
     t->msaa = msaa;
     t->format = depth ? DepthFormat(guest_format) : ColorFormat(guest_format);
     t->width = pitch;
-    t->height = std::max({height, old ? old->height : 0u, 720u});
+    // No target is taller than the rows of tiles EDRAM has at its pitch, and a
+    // new one is made that tall (within reason): depth contents cannot be
+    // copied into a taller texture.
+    const uint32_t sx = msaa >= 2 ? 2 : 1, sy = msaa >= 1 ? 2 : 1;
+    t->is64bpp = !depth && Is64bpp(guest_format);
+    t->tile_width = (t->is64bpp ? 40 : 80) / sx;
+    t->tile_height = 16 / sy;
+    t->pitch_tiles = (pitch + t->tile_width - 1) / t->tile_width;
+    t->max_height = std::min(std::max(1u, EDRAM_TILES / t->pitch_tiles) * t->tile_height, 8192u);
+    t->height = std::min(t->max_height, std::max(height, 1088u));
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.format = t->format;
     td.size = {t->width, t->height, 1};
@@ -1187,20 +1197,16 @@ class BackendImpl final : public Backend {
                WGPUTextureUsage_CopyDst;
     t->texture = wgpuDeviceCreateTexture(device_, &td);
     t->view = wgpuTextureCreateView(t->texture, nullptr);
-    // tileGeometry
-    const uint32_t sx = msaa >= 2 ? 2 : 1, sy = msaa >= 1 ? 2 : 1;
-    t->is64bpp = !depth && Is64bpp(guest_format);
-    t->tile_width = (t->is64bpp ? 40 : 80) / sx;
-    t->tile_height = 16 / sy;
-    t->pitch_tiles = (pitch + t->tile_width - 1) / t->tile_width;
     if (old) {
       EndPass();
       WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
       src.texture = old->texture;
       dst.texture = t->texture;
       WGPUExtent3D size{old->width, old->height, 1};
-      wgpuCommandEncoderCopyTextureToTexture(Encoder(), &src, &dst, &size);
-      t->initialized = old->initialized;
+      if (!depth) {
+        wgpuCommandEncoderCopyTextureToTexture(Encoder(), &src, &dst, &size);
+        t->initialized = old->initialized;
+      }
       for (auto& owner : tile_owner_) if (owner == old) owner = t.get();
       if (front_ == nullptr) {}
       // The old texture is referenced by the recorded copy; release after submit.
@@ -1270,19 +1276,32 @@ class BackendImpl final : public Backend {
     return pass_;
   }
 
+  std::vector<uint32_t> last_constants_[5];
+
   void Draw(const uint32_t* p, uint32_t n) {
     if (n < DRAW_HEADER_WORDS) { ++stats_.skipped_draws; return; }
+    // Constant blocks first: a block flagged kSameConstants is the previous
+    // draw's, even when that draw was skipped.
+    uint32_t counts[5];
+    uint32_t o = DRAW_HEADER_WORDS;
+    for (int i = 0; i < 5; ++i) {
+      counts[i] = p[16 + i] & ~kSameConstants;
+      if (p[16 + i] & kSameConstants) {
+        last_constants_[i].resize(counts[i]);
+        continue;
+      }
+      if (uint64_t(o) + counts[i] > n) { ++stats_.skipped_draws; return; }
+      last_constants_[i].assign(p + o, p + o + counts[i]);
+      o += counts[i];
+    }
     auto it = pipelines_.find(p[0]);
     if (it == pipelines_.end() || !it->second.pipeline) { ++stats_.skipped_draws; return; }
     Pipeline& entry = it->second;
-    const uint32_t counts[5] = {p[16], p[17], p[18], p[19], p[20]};
     const uint32_t index_format = p[21], vertex_count = p[22], binding_words = p[25];
-    uint32_t o = DRAW_HEADER_WORDS;
     const uint32_t* constants[5];
     uint64_t total = 0;
     for (int i = 0; i < 5; ++i) {
-      constants[i] = p + o;
-      o += counts[i];
+      constants[i] = last_constants_[i].data();
       total += ((counts[i] * 4ull) + uniforms_.align - 1) & ~uint64_t(uniforms_.align - 1);
     }
     const uint32_t* binding = p + o;

@@ -545,6 +545,11 @@ void Resolve() {
   }
 }
 
+// The last draw's constant blocks (WebGpuDrawHeader order), as the stream's
+// consumer has them.
+constexpr uint32_t kConstantBlocks = 5;
+std::vector<uint32_t> g_last_constants[kConstantBlocks];
+
 WebGpuRenderTargetsKey g_bound_targets{};
 bool g_targets_bound = false;
 
@@ -774,11 +779,26 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
       indices.values.empty() ? 0u
                              : (indices.use_32bit ? uint32_t(indices.values.size())
                                                   : uint32_t((indices.values.size() + 1) / 2));
-  const uint32_t system_words = sizeof(system) / 4;
-  const uint32_t payload = sizeof(WebGpuDrawHeader) / 4 + system_words +
-                           uint32_t(float_vertex.size() + float_pixel.size()) + kBoolLoopWords +
-                           kFetchWords + uint32_t(binding_words.size()) + index_words +
-                           uint32_t(host_vertices.size());
+  const std::pair<const void*, uint32_t> constant_blocks[kConstantBlocks] = {
+      {&system, uint32_t(sizeof(system) / 4)},
+      {float_vertex.data(), uint32_t(float_vertex.size())},
+      {float_pixel.data(), uint32_t(float_pixel.size())},
+      {&regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], kBoolLoopWords},
+      {&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], kFetchWords}};
+  uint32_t constant_words[kConstantBlocks];
+  uint32_t payload = sizeof(WebGpuDrawHeader) / 4 + uint32_t(binding_words.size()) + index_words +
+                     uint32_t(host_vertices.size());
+  for (uint32_t i = 0; i < kConstantBlocks; ++i) {
+    const auto& [data, words] = constant_blocks[i];
+    std::vector<uint32_t>& last = g_last_constants[i];
+    if (last.size() == words && !std::memcmp(last.data(), data, words * 4)) {
+      constant_words[i] = words | kSameConstants;
+      continue;
+    }
+    last.assign(static_cast<const uint32_t*>(data), static_cast<const uint32_t*>(data) + words);
+    constant_words[i] = words;
+    payload += words;
+  }
   const uint32_t pipeline_id = PipelineId(description);
   if ((g_mode & 2) && g_draws < 4000 && (g_draws % 50) == 0) {
     const auto window = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
@@ -806,11 +826,11 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   header.blend_constant[1] = regs.Get<float>(XE_GPU_REG_RB_BLEND_GREEN);
   header.blend_constant[2] = regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE);
   header.blend_constant[3] = regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA);
-  header.system_constant_words = system_words;
-  header.float_vertex_words = uint32_t(float_vertex.size());
-  header.float_pixel_words = uint32_t(float_pixel.size());
-  header.bool_loop_words = kBoolLoopWords;
-  header.fetch_words = kFetchWords;
+  header.system_constant_words = constant_words[0];
+  header.float_vertex_words = constant_words[1];
+  header.float_pixel_words = constant_words[2];
+  header.bool_loop_words = constant_words[3];
+  header.fetch_words = constant_words[4];
   header.index_format = indices.values.empty() ? 0u : (indices.use_32bit ? 2u : 1u);
   header.vertex_count = indices.values.empty() ? indices.vertex_count : uint32_t(indices.values.size());
   header.vertex_texture_mask = rectangle_list ? 0u : vertex_shader->GetUsedTextureMaskAfterTranslation();
@@ -818,16 +838,11 @@ bool WebGpuIssueDraw(const XenosSoftDraw& draw) {
   header.binding_words = uint32_t(binding_words.size());
   std::memcpy(w, &header, sizeof(header));
   w += sizeof(header) / 4;
-  std::memcpy(w, &system, sizeof(system));
-  w += system_words;
-  std::memcpy(w, float_vertex.data(), float_vertex.size() * 4);
-  w += float_vertex.size();
-  std::memcpy(w, float_pixel.data(), float_pixel.size() * 4);
-  w += float_pixel.size();
-  std::memcpy(w, &regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], kBoolLoopWords * 4);
-  w += kBoolLoopWords;
-  std::memcpy(w, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], kFetchWords * 4);
-  w += kFetchWords;
+  for (uint32_t i = 0; i < kConstantBlocks; ++i) {
+    if (constant_words[i] & kSameConstants) continue;
+    std::memcpy(w, constant_blocks[i].first, constant_words[i] * 4);
+    w += constant_words[i];
+  }
   std::memcpy(w, binding_words.data(), binding_words.size() * 4);
   w += binding_words.size();
   if (index_words) {
@@ -860,6 +875,7 @@ uint32_t r360_gpu_set_mode(uint32_t mode) {
   // again.
   rx::g_mode = mode;
   rx::g_targets_bound = false;
+  for (auto& block : rx::g_last_constants) block.clear();
   rx::ShaderIds().clear();
   rx::g_pipelines.clear();
   for (bool& sent : rx::g_resolve_shader_sent) sent = false;

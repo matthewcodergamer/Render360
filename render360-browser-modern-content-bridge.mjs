@@ -9,7 +9,7 @@ import {inspectCapturedXenosShaders} from './render360-xenos-shader-runtime.mjs'
 import {validateCapturedXenosShadersWebGPU} from './render360-webgpu-title-shaders.mjs';
 import {captureTitleFrontbuffer,ensureTitleWebGPUCanvas,hideTitleFrontbuffer,presentTitleFrontbuffer,showTitleWebGPUCanvas} from './render360-title-frontbuffer.mjs';
 import {createRgbaFramePresenter} from './render360-webgpu-runtime.mjs';
-import {createXenosWebGpuPlayPath,webGpuPlayPathRequested} from './render360-webgpu-play.mjs';
+import {createTitleRenderer,createXenosWebGpuPlayPath,titleRendererFor} from './render360-webgpu-play.mjs';
 import {browserPerformanceDefaults,createAdaptivePerformancePolicy} from './render360-performance-policy.mjs';
 import {hasGuestAsyncIo,prepareStfsGuestVfs,prepareXexGuestVfs,runWithGuestVfsRetries} from './render360-guest-vfs.mjs';
 import {readStfsEntryBytes} from './render360-stfs-browser-extractor.mjs';
@@ -24,34 +24,12 @@ let activeScheduler=null;
 let activePresenter=null;
 
 function stage(onStage,stage,message,extra={}){onStage?.({stage,message,...extra});}
-function guestRunOptions(bootstrap,onStage,config={}){
-  // WebGPU play path (render360-webgpu-play.mjs) when requested; frames
-  // come from the software renderer until it is ready or if it fails.
-  const play={path:null,pending:false,failed:false};
-  if(webGpuPlayPathRequested(config)&&globalThis.navigator?.gpu){
-    play.pending=true;
-    createXenosWebGpuPlayPath(bootstrap,ensureTitleWebGPUCanvas()).then(path=>{
-      play.path=path;activePresenter=path;
-      stage(onStage,'renderer','WebGPU Xenos renderer active (port of Xenia’s Vulkan backend)');
-    },error=>{
-      play.failed=true;
-      console.warn('[Render360] WebGPU Xenos renderer unavailable:',error);
-      stage(onStage,'renderer',`WebGPU Xenos renderer unavailable: ${error?.message||error}`);
-    }).finally(()=>{play.pending=false;});
-  }
-  return browserGuestRunOptions({bootstrap,onProgress:(message,extra)=>stage(onStage,'execute',message,extra),
-    onSlice:()=>play.path?.slice(),
-    gpuTimestampMs:()=>play.path?.takeGpuTimestampMs?.()??null,
-    onFrame:()=>{
-      if(play.path?.lost){try{play.path.destroy?.();}catch{}play.path=null;}
-      if(play.path){
-        if(play.path.frame())return play.path.takeFrameMetrics?.()??null;
-      }
-      const frame=captureTitleFrontbuffer({bootstrap,view:true});
-      const p0=globalThis.performance?.now?.()??Date.now();
-      if(frame?.captured)presentTitleFrontbuffer(frame);
-      return {presentCpuMs:(globalThis.performance?.now?.()??Date.now())-p0,jsReplayMs:0};
-    }});
+async function guestRunOptions(bootstrap,onStage,config={}){
+  const renderer=createTitleRenderer({bootstrap,config,onMessage:message=>stage(onStage,'renderer',message)});
+  activePresenter=renderer;
+  await renderer.ready;
+  return browserGuestRunOptions({bootstrap,config,onProgress:(message,extra)=>stage(onStage,'execute',message,extra),
+    onSlice:renderer.onSlice,gpuTimestampMs:renderer.gpuTimestampMs,onFrame:renderer.onFrame});
 }
 async function getBootstrap(onStage=null){
   const wasCached=Boolean(globalThis.render360PpcRuntimeIdentity?.verified);
@@ -143,8 +121,9 @@ async function executeNativeHirCompatibility({core,bootstrap,image,securityKey,o
   if((setExecute(1)>>>0)!==1)throw new Error('Unable to enable native HIR compatibility execution');
   let result;
   try{
+    const runOptions=await guestRunOptions(bootstrap,onStage,config);
     result=await runWithGuestVfsRetries(
-      ()=>handoffDefaultXex({core,bootstrap,image,encryptedSecurityKey:securityKey,scanEntryFunction:true,prepareMainThreadContext:true,hostIo:vfs?.fetchPending??null,...guestRunOptions(bootstrap,onStage,config)}),
+      ()=>handoffDefaultXex({core,bootstrap,image,encryptedSecurityKey:securityKey,scanEntryFunction:true,prepareMainThreadContext:true,hostIo:vfs?.fetchPending??null,...runOptions}),
       {bootstrap,fetchPending:vfs?.fetchPending??(async()=>false),onRetry:(pending,attempt)=>stage(onStage,'extract',`Loading ${pending.path} for the title (${attempt})…`)},
     );
   }finally{
@@ -320,19 +299,19 @@ prepared.bytes=null;if(prepared.package?.extract)prepared.package.extract.captur
 let result=await translateOnlyXex({core,bootstrap,image,securityKey,onStage});if(run!==activeRun)return null;
 let threaded=null,xenosPlayPath=null,xenosCanvas=null,rendererOverride=null;
 const generatedSession=await createBrowserTitlePpcSession({bootstrap,clearContext:true});
-if(generatedSession.functionCount>0&&config.renderer==='webgpu-xenos'){
+if(generatedSession.functionCount>0&&titleRendererFor(config)==='webgpu-xenos'){
   try{
     xenosCanvas=ensureTitleWebGPUCanvas();
     if(!xenosCanvas)throw new Error('WebGPU title canvas unavailable');
     xenosPlayPath=await createXenosWebGpuPlayPath(bootstrap,xenosCanvas);
     activePresenter=xenosPlayPath;
-    stage(onStage,'renderer','WebGPU Xenos renderer active (experimental; direct command-stream replay)');
+    stage(onStage,'renderer','Drawing with WebGPU');
   }catch(error){
     rendererOverride='software';
-    stage(onStage,'renderer',`WebGPU Xenos unavailable; using Software Renderer: ${error?.message||error}`);
+    stage(onStage,'renderer',`WebGPU is not available (${error?.message||error}); drawing with the slower software renderer`);
   }
 }else if(generatedSession.functionCount>0){
-  stage(onStage,'renderer',`Software Xenos rasterizer active (${config.renderer||'auto'}). Select WebGPU Renderer (experimental) in Settings to try native Xenos command-stream rendering.`);
+  stage(onStage,'renderer','Drawing with the software renderer');
 }
 if(generatedSession.functionCount>0){
   const tiers=generatedSession.functionTiers||[];

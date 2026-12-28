@@ -7,6 +7,7 @@ import {inspectCapturedXenosShaders} from './render360-xenos-shader-runtime.mjs'
 import {validateCapturedXenosShadersWebGPU} from './render360-webgpu-title-shaders.mjs';
 import {captureTitleFrontbuffer,ensureTitleWebGPUCanvas,hideTitleFrontbuffer,presentTitleFrontbuffer,showTitleWebGPUCanvas} from './render360-title-frontbuffer.mjs';
 import {createRgbaFramePresenter} from './render360-webgpu-runtime.mjs';
+import {createTitleRenderer} from './render360-webgpu-play.mjs';
 import {readGpuActivitySignature,readXenosShaderSignature} from './render360-runtime-inspection-cache.mjs';
 
 const ENTRY_WINDOW_BYTES=64*1024;
@@ -281,7 +282,7 @@ async function driveRemainingTitleThreads({run,state}){
   return loop;
 }
 
-export async function runModernXboxIso(file){
+export async function runModernXboxIso(file,config={}){
   if(!file||typeof file.slice!=='function')throw new TypeError('Xbox ISO File/Blob required');
   const run=++activeRun;showGame(file);
   setText('boundaryTitle','Mounting real XDVDFS ISO…');setText('boundaryText','Reading the disc filesystem directly from the selected File/Blob, locating default.xex, then entering the modern retail XEX → PPC/kernel path. The whole ISO is not copied into memory.');
@@ -290,7 +291,10 @@ export async function runModernXboxIso(file){
   try{
     const [core,bootstrap]=await Promise.all([getCore(),getBootstrap()]);trapBootstrap=bootstrap;if(run!==activeRun)return null;
     setGate('gateExtract','','DEFAULT.XEX');setText('boundaryTitle','default.xex found — preparing retail image…');setText('boundaryText','Decrypting/decompressing and mapping the real title image, translating it without side effects, then running it through the native Xbox guest-thread scheduler.');
-    const guestRun=browserGuestRunOptions({bootstrap,onFrame:()=>{const frame=captureTitleFrontbuffer({bootstrap,view:true});if(frame?.captured)presentTitleFrontbuffer(frame);},onProgress:message=>{if(run===activeRun){setText('boundaryTitle','Game running');setText('boundaryText',message);}}});
+    const renderer=createTitleRenderer({bootstrap,config,onMessage:message=>hostLog('info',message)});
+    activePresenter=renderer;
+    await renderer.ready;if(run!==activeRun)return null;
+    const guestRun=browserGuestRunOptions({bootstrap,config,onSlice:renderer.onSlice,gpuTimestampMs:renderer.gpuTimestampMs,onFrame:renderer.onFrame,onProgress:message=>{if(run===activeRun){setText('boundaryTitle','Game running');setText('boundaryText',message);}}});
     const handoff=await handoffXboxIsoBrowser({core,file,bootstrap,entryBytes:ENTRY_WINDOW_BYTES,guestRun});if(run!==activeRun)return handoff.result;
     const {result,threadScheduler,primaryThread,schedulerReport,schedulerBlocker}=handoff;
     let ppcSession=handoff.ppcSession??null;

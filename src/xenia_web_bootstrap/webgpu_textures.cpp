@@ -859,6 +859,11 @@ void WebGpuTexturesReset() {
 uint32_t WebGpuSwapTexture(const uint32_t* fetch_constant, uint32_t* host_swizzle) {
   xenos::xe_gpu_texture_fetch_t fetch;
   std::memcpy(&fetch, fetch_constant, sizeof(fetch));
+  // VdSwap passes the front buffer's virtual address (Xenia converts it with
+  // GetPhysicalAddress): the 0xE0000000 view starts one page into physical
+  // memory. Unconverted, the picture came out one tile (32 pixels) right.
+  const uint32_t page = fetch.base_address;
+  fetch.base_address = (page & 0x1FFFFu) + (page >= 0xE0000u ? 1u : 0u);
   TextureKey key;
   BindingInfoFromFetchConstant(fetch, key, nullptr);
   *host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA;

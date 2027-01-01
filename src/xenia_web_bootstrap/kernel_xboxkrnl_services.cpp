@@ -326,6 +326,7 @@ R360_FIBER_LOCAL uint32_t g_caller_lr = 0;
 R360_FIBER_LOCAL uint32_t g_caller_r1 = 0;
 uint32_t g_irql = 0;
 uint32_t g_next_thread_id = 2;  // The primary thread is thread id 1.
+uint8_t g_next_cpu = 0;  // Round robin for threads that ask for no processor.
 uint64_t g_virtual_time_100ns = 0;
 uint32_t g_timestamp_bundle = 0;
 uint64_t g_uptime_origin_ms = 0;
@@ -1276,6 +1277,22 @@ bool InitializeKThread(uint32_t kthread, uint32_t stack_base,
   return ok;
 }
 
+// Xenia GetFakeCpuNumber: an affinity mask names one of the six hardware
+// threads; a thread without one takes the next in turn.
+uint8_t CpuFromAffinity(uint32_t mask) {
+  mask &= 0x3Fu;
+  if (!mask) return g_next_cpu = uint8_t((g_next_cpu + 1u) % 6u);
+  uint8_t cpu = 0;
+  while (mask >>= 1) ++cpu;
+  return cpu;
+}
+
+// Xenia XThread::SetActiveCpu: titles index per-processor data with the number
+// in KPCR current_cpu (+0x10C), mirrored in KTHREAD current_cpu (+0xBF).
+bool SetThreadCpu(uint32_t pcr, uint32_t kthread, uint8_t cpu) {
+  return Wr8(pcr + 0x10Cu, cpu) && Wr8(kthread + 0x0BFu, cpu);
+}
+
 // Allocates KTHREAD, KPCR and TLS for a native registry thread whose stack is
 // already mapped. Returns the KTHREAD address or 0.
 uint32_t PrepareThreadObjects(uint32_t native, uint32_t start_address,
@@ -1304,7 +1321,7 @@ uint32_t PrepareThreadObjects(uint32_t native, uint32_t start_address,
   if (!Wr32(pcr + 0x000u, tls_address) || !Wr32(pcr + 0x030u, pcr) ||
       !Wr32(pcr + 0x070u, stack_base) || !Wr32(pcr + 0x074u, stack_limit) ||
       !Wr32(pcr + 0x100u, kthread) ||
-      !Wr8(pcr + 0x10Cu, uint8_t((creation_flags >> 24) & 7u)) ||
+      !SetThreadCpu(pcr, kthread, CpuFromAffinity(creation_flags >> 24)) ||
       !Wr32(pcr + 0x150u, 0)) {
     return 0;
   }
@@ -1397,10 +1414,6 @@ uint32_t KernelExportTrampoline(uint32_t module_id, uint32_t ordinal) {
 std::map<uint32_t, int32_t>& ThreadPriority() {
   static std::map<uint32_t, int32_t> priority;
   return priority;
-}
-std::map<uint32_t, uint32_t>& ThreadAffinity() {
-  static std::map<uint32_t, uint32_t> affinity;
-  return affinity;
 }
 
 // ---------------------------------------------------------------------------
@@ -3571,11 +3584,23 @@ uint32_t DispatchXboxkrnl(uint32_t ordinal, const uint32_t* a) {
     }
     case kx::KeSetAffinityThread: {
       if (!r4) return X_STATUS_INVALID_PARAMETER;
-      const uint32_t previous = ThreadAffinity().count(r3) ? ThreadAffinity()[r3] : 1u;
-      if (r5 && !Wr32(r5, previous)) return Invalid();
-      uint32_t lowest = 1u;
-      while (lowest && !(r4 & lowest)) lowest <<= 1;
-      ThreadAffinity()[r3] = lowest ? lowest : 1u;
+      // (kthread, affinity_mask, previous_affinity_ptr)
+      uint32_t pcr = 0;
+      const auto it = CreatedThreadBlocks().find(r3);
+      if (it != CreatedThreadBlocks().end()) {
+        pcr = it->second.pcr;
+      } else {
+        // The loader's own thread: known when it is the one calling.
+        uint32_t current = 0;
+        if (g_caller_r13 && Rd32(g_caller_r13 + 0x100u, &current) && current == r3) {
+          pcr = g_caller_r13;
+        }
+      }
+      if (!pcr) return X_STATUS_SUCCESS;
+      uint8_t previous = 0;
+      if (!Rd8(pcr + 0x10Cu, &previous)) return Invalid();
+      if (r5 && !Wr32(r5, 1u << previous)) return Invalid();
+      if (!SetThreadCpu(pcr, r3, CpuFromAffinity(r4))) return Invalid();
       return X_STATUS_SUCCESS;
     }
     case kx::KeQueryBasePriorityThread:
@@ -6106,6 +6131,7 @@ void ResetExtendedKernelServices() {
   g_caller_r13 = g_caller_lr = g_caller_r1 = 0;
   g_irql = 0;
   g_next_thread_id = 2;
+  g_next_cpu = 0;
   g_virtual_time_100ns = 0;
   g_timestamp_bundle = 0;
   g_uptime_origin_ms = 0;
@@ -6134,7 +6160,6 @@ void ResetExtendedKernelServices() {
   PhysicalVirtualBases().clear();
   Objects().clear();
   ThreadPriority().clear();
-  ThreadAffinity().clear();
   g_kernel_module_handles = {};
   g_audio_clients = {};
   g_audio_origin_ns = g_audio_frames_played = 0;

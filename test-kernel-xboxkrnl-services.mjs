@@ -209,7 +209,22 @@ const threadTls=r32(threadPcr);expect(r32(threadTls)===0x11223344&&r32(threadTls
 expect((need('r360_guest_thread_state')(native)>>>0)===3,'CREATE_SUSPENDED thread was not suspended');
 expect(k('NtResumeThread',threadHandle,P+0xB20)===0&&r32(P+0xB20)===1,'NtResumeThread previous count mismatch');
 expect(k('NtWaitForSingleObjectEx',threadHandle,1,0,zeroTimeout)===0x102,'running thread handle should not be signalled');
-expect(k('KeSetAffinityThread',threadObject,4,P+0xB30)===0&&r32(P+0xB30)===1,'KeSetAffinityThread mismatch');
+// Titles index per-processor data with KPCR current_cpu (+0x10C, KTHREAD +0xBF),
+// so it must name the processor asked for (Xenia GetFakeCpuNumber).
+const cpuOf=(pcr,object)=>{expect(r8(pcr+0x10C)===r8(object+0xBF),'KPCR and KTHREAD processor numbers differ');return r8(pcr+0x10C);};
+// This thread asked for no processor, so it took the next one in turn.
+expect(cpuOf(threadPcr,threadObject)===1,'thread without affinity did not take processor 1');
+expect(k('KeSetAffinityThread',threadObject,4,P+0xB30)===0&&r32(P+0xB30)===2&&cpuOf(threadPcr,threadObject)===2,'KeSetAffinityThread did not move the thread');
+expect(k('KeSetAffinityThread',threadObject,0x10,P+0xB30)===0&&r32(P+0xB30)===4&&cpuOf(threadPcr,threadObject)===4,'KeSetAffinityThread previous mask mismatch');
+// The loader's own thread moves too, and back.
+expect(k('KeSetAffinityThread',KTHREAD,8,P+0xB30)===0&&r32(P+0xB30)===1&&cpuOf(PCR,KTHREAD)===3,'primary thread affinity ignored');
+expect(k('KeSetAffinityThread',KTHREAD,1,P+0xB30)===0&&r32(P+0xB30)===8&&cpuOf(PCR,KTHREAD)===0,'primary thread affinity not restored');
+for(const [mask,cpu] of [[0x01,0],[0x02,1],[0x04,2],[0x08,3],[0x10,4],[0x20,5]]){
+  expect(k('ExCreateThread',P+0xB50,0,P+0xB54,0x82001000,0x82002000,0,((mask<<24)|1)>>>0)===0,'ExCreateThread with affinity failed');
+  w32(P+0xB58,0);k('ObReferenceObjectByHandle',r32(P+0xB50),0xD01BBEEF,P+0xB58);const object=r32(P+0xB58);
+  const pcr=need('r360_guest_thread_pcr')(need('r360_guest_thread_find_by_kthread')(object)>>>0)>>>0;
+  expect(cpuOf(pcr,object)===cpu,`creation affinity 0x${mask.toString(16)} gave processor ${r8(pcr+0x10C)}, not ${cpu}`);
+}
 expect(k('ObReferenceObjectByHandle',threadHandle,0xD00EBEEF,P+0xB10)===0xC0000024,'object type mismatch not reported');
 // Pseudo-handle -2 is the current thread.
 expect(k('NtDuplicateObject',0xFFFFFFFE,P+0xB40,0)===0&&r32(P+0xB40)!==0,'NtDuplicateObject(current thread) failed');

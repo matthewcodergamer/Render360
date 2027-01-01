@@ -1080,6 +1080,12 @@ uint32_t r360_fiber_entry() {
       return hir ? hir : 1u;
     }
   }
+  // A thread that exits can hand over to one that never ran: like every other
+  // switch, this one needs the target's stack and Asyncify buffer.
+  if (!rx::EnsureFiberMemory(rx::g_fibers[target], target != 0)) {
+    std::fprintf(stderr, "R360_FIBER_STOP no-memory fiber=%u target=%u\n", rx::g_current, target);
+    return hir ? hir : 1u;
+  }
   rx::g_target = target;
   rx::g_switch_pending = true;
   ++rx::g_switches;

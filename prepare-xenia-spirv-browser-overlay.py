@@ -52,6 +52,30 @@ new_range = "      max_storage_buffer_range(all ? UINT32_MAX : (512 * 1024 * 102
 if old_range not in source:
     raise SystemExit("SPIR-V translator conservative storage-range anchor drifted")
 source = source.replace(old_range, new_range, 1)
+
+# A shader with jumps or loops runs as a switch over the program counter, and
+# Xenia lets one case fall through into the next label. WGSL cannot express a
+# fall-through case, so Naga rejects the whole shader and its draws are lost
+# (Braid's background). Reach the next label through the enclosing loop instead,
+# the way jumps already do.
+old_fall = """  // The previous block may have already been terminated if was exece.
+  if (!builder_->getBuildPoint()->isTerminated()) {
+    builder_->createBranch(new_case);
+  }
+"""
+new_fall = """  // The previous block may have already been terminated if was exece.
+  if (!builder_->getBuildPoint()->isTerminated()) {
+    // WGSL has no fall-through: continue the loop with this label as the PC.
+    main_switch_next_pc_phi_operands_.push_back(
+        builder_->makeIntConstant(int(cf_index)));
+    main_switch_next_pc_phi_operands_.push_back(
+        builder_->getBuildPoint()->getId());
+    builder_->createBranch(main_loop_continue_);
+  }
+"""
+if old_fall not in source:
+    raise SystemExit("SPIR-V translator label fall-through anchor drifted")
+source = source.replace(old_fall, new_fall, 1)
 SOURCE.write_text(source)
 
 print("Prepared browser-safe Xenia SPIR-V translator: Vulkan device seam removed; one logical 512 MiB shared-memory binding selected for WGSL compatibility")

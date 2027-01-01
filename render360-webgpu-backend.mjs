@@ -108,7 +108,19 @@ export class XenosWebGpuBackend{
   async init(){
     const {loadSpirvToWgslConverter}=await import('./render360-spirv-wgsl-runtime.mjs');
     this.convert=(await loadSpirvToWgslConverter()).convert;
+    // Guest pixel shaders sample textures inside their own branches. WGSL
+    // rejects derivatives there unless told otherwise, and one rejected shader
+    // loses its draws. Browsers without the directive do not get it.
+    const directive='diagnostic(off,derivative_uniformity);\n';
+    this.shaderDirective=await this.acceptsWgsl(`${directive}@fragment fn main(){}`)?directive:'';
     return this;
+  }
+
+  async acceptsWgsl(code){
+    if(!this.device.pushErrorScope)return false;
+    this.device.pushErrorScope('validation');
+    this.device.createShaderModule({label:'Render360 WGSL probe',code});
+    return !(await this.device.popErrorScope());
   }
 
   encoderForCommands(timestamp=true){
@@ -206,7 +218,7 @@ export class XenosWebGpuBackend{
     const shader={id,stage,textures:Array.from(p.subarray(5,5+textureCount)),
       samplers:Array.from(p.subarray(5+textureCount,5+textureCount+samplerCount))};
     try{
-      shader.wgsl=this.convert(spirv);
+      shader.wgsl=(this.shaderDirective||'')+this.convert(spirv);
       shader.bindings=parseWgslBindings(shader.wgsl);
       shader.module=this.device.createShaderModule({label:`Render360 Xenos ${stage?'pixel':'vertex'} shader ${id}`,code:shader.wgsl});
     }catch(error){shader.error=String(error?.message||error);}

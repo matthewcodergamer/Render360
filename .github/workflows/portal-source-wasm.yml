@@ -65,7 +65,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(tr -d '[:space:]' < VERSION)" = '74'
+          test "$(tr -d '[:space:]' < VERSION)" = '76'
           node --check recompiled/pc/portal/source-wasm/portal-package-adapter.mjs
           node --check recompiled/pc/portal/source-wasm/portal-source-worker.mjs
           node --check runtime/pc-recompiled-runtime.js

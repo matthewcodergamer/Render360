@@ -13,7 +13,7 @@ import * as synthetic from './tests/support/synthetic-title.mjs';
 
 const wasmPath=process.argv[2]||'build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm';
 const bytes=fs.readFileSync(wasmPath);
-const metadata={release:JSON.parse(fs.readFileSync('xenia_ppc_bootstrap.meta.json')).release,sourceCommit:'0'.repeat(40),sourceRun:'0',sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};
+const metadata={release:Number(fs.readFileSync('VERSION','utf8').trim()),sourceCommit:'0'.repeat(40),sourceRun:'0',sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};
 const expect=(cond,message)=>{if(!cond)throw new Error(message);};
 const quiet=()=>{};
 for(const name of ['info','debug'])console[name]=quiet;

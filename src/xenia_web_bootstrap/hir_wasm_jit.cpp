@@ -41,6 +41,7 @@ uint32_t JitReturnAddressSlot();
 uint32_t JitReturnValidSlot();
 // Guest call depth, and the return address expected at each depth.
 uint32_t JitExecutionDepthAddress();
+uint32_t JitMaxGuestCallDepth();
 uint32_t JitExpectedReturnsAddress();
 uint32_t JitExpectedReturnValidAddress();
 // Target of the direct b/bl at `source` (the executor's fallback for a CALL
@@ -2213,6 +2214,9 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
       UnwindCheck(k);
       Get(kLocTmp); Op(oI32Eqz);
       IfUnlikely(); I32(int32_t(kJitStatusFailed)); Op(oReturn); End();
+      // 2: a longjmp is unwinding through this function.
+      Get(kLocTmp); I32(2); Op(oI32Eq);
+      IfUnlikely(); I32(int32_t(kJitStatusReturned)); Op(oReturn); End();
       if (instr->flags & CALL_TAIL) { I32(int32_t(kJitStatusReturned)); Op(oReturn); }
       if (conditional) {
         Else();
@@ -2238,7 +2242,7 @@ bool Emitter::EmitNative(Instr* instr, uint32_t k, uint32_t source) {
         Get(kLocReplay); Op(oI32Eqz);
         If();
         I32(int32_t(JitExecutionDepthAddress())); Mem(oI32Load, 2, 0); I32(1); Op(oI32Sub); Tee(kLocTmpB);
-        I32(64); Op(oI32LtU);
+        I32(int32_t(JitMaxGuestCallDepth())); Op(oI32LtU);
         If();
         Get(kLocTmpB); Mem(oI32Load8U, 0, JitExpectedReturnValidAddress());
         Get(kLocTmpB); I32(3); Op(oI32Shl); Mem(oI32Load, 2, JitExpectedReturnsAddress());

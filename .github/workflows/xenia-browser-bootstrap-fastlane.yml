@@ -19,6 +19,8 @@ on:
       - 'render360-guest-fibers.mjs'
       - 'render360-guest-jit.mjs'
       - 'prepare-hir-jit-overlay.py'
+      - 'prepare-hir-hot-path-overlay.py'
+      - 'prepare-hir-nonlocal-return-overlay.py'
       - 'prepare-xenia-ppc-spin-hint-overlay.py'
       - 'fetch-xenia.sh'
       - 'xenia-ppc-sources.sh'
@@ -26,6 +28,7 @@ on:
       - 'test-guest-jit-osr.mjs'
       - 'test-guest-jit-sequences.mjs'
       - 'test-guest-fiber-spin-wait.mjs'
+      - 'test-guest-longjmp-deep-calls.mjs'
       - 'test-webgpu-shared-memory.mjs'
       - 'test-xma-decoder.mjs'
       - 'tests/xma-encoder.mjs'
@@ -215,7 +218,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for test in jit-differential jit-osr jit-sequences fiber-spin-wait; do
+          for test in jit-differential jit-osr jit-sequences fiber-spin-wait longjmp-deep-calls; do
             timeout 300s node ./test-guest-$test.mjs build/xenia-ppc-bootstrap/xenia_ppc_bootstrap.wasm 2>jit-stderr.log \
               || { tail -n 40 jit-stderr.log; exit 1; }
           done

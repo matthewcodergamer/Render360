@@ -119,7 +119,7 @@ assert.match(worker,/blockedNativeFiles:blockedCount/);
 assert.match(pcStorage,/exe\|dll\|so\|dylib/);
 assert.match(pcStorage,/nativeGameBinariesFiltered:true/);
 assert.match(pcStorage,/Old saved installs may still list native/);
-assert.match(serviceWorker,/VERSION='76'/);
+assert.match(serviceWorker,/VERSION='77'/);
 
 assert.match(pcRuntime,/inputCanvas=session\.sourceCanvas\|\|presenter\.sourceCanvas/);
 assert.match(pcRuntime,/runtime\.recompiledControllerInput=controllerInput/);

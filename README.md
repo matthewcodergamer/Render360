@@ -1,51 +1,40 @@
 # Render360 — Xenia-Web
 
-**Release 75** · Experimental browser-native Xbox 360 emulator research project built around Xenia's PPC/HIR architecture, WebAssembly, sparse Xbox guest memory and WebGPU, with a separate PC Source/Portal WebAssembly bring-up path.
+**Release 77** · Experimental browser-native Xbox 360 emulator built around Xenia's PPC/HIR architecture, compiled to WebAssembly, drawing with WebGPU. There is a separate PC Source/Portal WebAssembly bring-up path.
 
 > Render360 is not claiming Xbox 360 commercial-game playability yet. A title is only promoted when a real user-supplied game continuously executes, produces real GPU work, presents title-produced frames, and accepts working input without synthetic frame substitution.
 
 This README is the current public project status. Historical percentages and old screenshots are not compatibility ratings.
 
-## Current status — October 9, 2026
+## Current status — January 2, 2027
 
-```text
-XBOX 360 / XENIA-WEB TRACK
-STFS / CON PACKAGE INPUT                    WORKING FOUNDATION
-XISO / XGD / XDVDFS ISO INPUT              WORKING FOUNDATION
-RETAIL XEX PREPARATION                     WORKING FOUNDATION
-XBOX PE SECTION MAPPING                    WORKING FOUNDATION
-XENIA PPC SCANNER / HIR FRONTEND           WORKING FOUNDATION
-WASM32 XENIA BOOTSTRAP (-O2)               WORKING FOUNDATION
-SPARSE 32-BIT XBOX GUEST MEMORY            WORKING FOUNDATION (page table)
-PPC CONTEXT / NESTED GUEST CALLS           ACTIVE BRING-UP
-PPC INSTRUCTION SEMANTICS (HIR EXECUTOR)   XENIA TEST SUITE 1398/1398; CI
-XBOXKRNL / XAM STARTUP SERVICES            PORTED FROM XENIA; CI CRITICS
-GUEST FILE SYSTEM (game:, d:, Cdrom0)      IMPLEMENTED; CI CRITICS
-SAVE DATA (XamContent, save:)              IMPLEMENTED; KEPT PER SESSION
-GUEST THREAD / TLS / KTHREAD / KPCR        IMPLEMENTED; PREEMPTIVE FAIR-SHARE SCHEDULER
-THREADS THAT BLOCK AND RESUME              IMPLEMENTED (Asyncify fibers on the HIR executor)
-NESTED-CALL TRANSLATION CACHE              IMPLEMENTED (about 8x faster startup)
-GPU INTERRUPTS (vblank + CP INTERRUPT)     IMPLEMENTED (Xenia ExecuteInterrupt)
-XENOS PM4 / RING FOUNDATION                BANJO-TOOIE DRIVES IT (WAIT_REG_MEM, fences, IBs)
-VdSwap / XE_SWAP PATH                      CI-PROVEN FOUNDATION
-XENOS SOFTWARE RENDERER (EDRAM, RESOLVES)  BANJO-TOOIE "LOADING..." SCREEN RENDERED; NOT REAL-TIME
-CONTROLLER -> XINPUT                       WIRED (KEYBOARD, PAGE PAD, GAMEPAD)
-XENOS SHADER -> SPIR-V -> WGSL / WEBGPU    CI-PROVEN FOUNDATION
-REAL XBOX COMMERCIAL-TITLE FIRST FRAME     BANJO-TOOIE LOADING SCREEN (TITLE-RENDERED PIXELS)
-XBOX COMMERCIAL GAMEPLAY                   NOT YET VERIFIED
+"Test machine" below means the headless runner (`tools/run-title.mjs`) on a 2-core Linux server, with WebGPU checked through Dawn on a software Vulkan driver. It is not an iPhone.
 
-PC SOURCE / PORTAL TRACK                   UNCHANGED SINCE SEPTEMBER 7
-WORKERFS RETAIL CONTENT MOUNT              VERIFIED ON IPHONE
-SOURCE ENGINE CALLMAIN ENTRY               REACHED
-SOURCE FILESYSTEM MODULE LOAD              CURRENT BRING-UP BOUNDARY
-PORTAL GAMEPLAY / RENDERED FRAME           NOT YET VERIFIED
-```
+| Game | Test machine | iPhone 11 (last owner report) |
+|---|---|---|
+| Braid (XBLA) | Title scene renders; the character moves with the left stick | Release 76 reaches "Loading..." and stays there, with no frame rate shown |
+| Limbo (XBLA) | Boots through the Xbox Live Arcade logo to the title and "LOADING", also on the WebGPU path; gameplay not reached yet | Release 76 showed a black screen (fixed in 77, not yet re-tested) |
+| Banjo-Tooie (XBLA) | Loading screen and frame loop | The browser tab was killed (memory) |
 
-### Braid: where it stands
+Known limits:
 
-The last real-device Braid measurement (iPhone, V74) got past the V58 shared-epilog blocker, executed 38 HIR instructions from entry `0x8236EF38`, made five kernel calls and then called `xboxkrnl!HalReturnToFirmware` (ordinal `0x28`). That is the title deliberately giving up, not an emulator crash: Xenia implements the same export as process exit. It almost always means an earlier kernel call returned something the game did not accept.
+- **Speed is the main one.** Braid needs about 24 billion guest instructions of loading before its title, and presents almost no frames while it loads. Limbo's title scene costs about 31 million instructions per frame.
+- Draws that write to no colour or depth target are skipped.
+- GTA V and Red Dead Redemption do not run: kernel calls and APC delivery are still missing, and they are far beyond the current speed.
 
-V75 therefore replaces the placeholder kernel surface with a port of Xenia's own `xboxkrnl`/`xam` behaviour (see below). Braid has **not** been re-measured on a device with V75 yet. The next real-device run is the next authoritative data point; the browser now names the stop reason and lists the kernel calls behind it, so one run tells us exactly what to fix next.
+### Release 77: two CPU bugs that stopped Limbo
+
+- **`longjmp` was treated as a normal return.** Limbo's image loader (libjpeg) reports errors that way while loading its first boot logo. The emulator then carried on inside `longjmp` and crashed. It now unwinds to the function that called `setjmp` and resumes there (`prepare-hir-nonlocal-return-overlay.py`).
+- **Return addresses were only tracked for 64 nested calls.** Deeper than that (Limbo's physics callbacks), every return looked like a jump and the code after each call ran twice. The limit is now 1024.
+- Both have a regression test: `test-guest-longjmp-deep-calls.mjs`, run by the publish workflow.
+
+### Release 76: shared guest execution
+
+- Guest threads get the processor number they ask for, a thread that exits frees its fiber stack correctly, and two WGSL translation errors that dropped shaders are fixed. With these, Braid reaches its title scene on the test machine.
+
+## History
+
+Notes from October 2026 (releases 73-75). Their status lines are out of date.
 
 ### October 9: Banjo-Tooie draws its loading screen; loader threads now run
 

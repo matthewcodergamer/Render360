@@ -252,6 +252,9 @@ export class XenosWebGpuBackend{
         if(blend&&blendableFormat(format))target.blend=blend;
         targets.push(target);
       }
+      // No color and no depth target: such a draw writes nothing, and WebGPU
+      // rejects a pipeline without an attachment. draw() skips it.
+      if(!targets.length&&!d.depthFormat){this.pipelines.set(id,entry);return;}
       const descriptor={label:`Render360 Xenos pipeline ${id}`,layout,
         vertex:{module:vs.module,entryPoint:'main'},
         primitive:{topology:['point-list','line-list','line-strip','triangle-list','triangle-strip'][d.topology],

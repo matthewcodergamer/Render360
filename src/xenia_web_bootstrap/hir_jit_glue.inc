@@ -120,6 +120,7 @@ uint32_t JitReturnAddressSlot() {
 }
 // What the generated code's inline check of a returning bclr reads.
 uint32_t JitExecutionDepthAddress() { return uint32_t(reinterpret_cast<uintptr_t>(&g_execution_depth)); }
+uint32_t JitMaxGuestCallDepth() { return kR360MaxGuestCallDepth; }
 uint32_t JitExpectedReturnsAddress() { return uint32_t(reinterpret_cast<uintptr_t>(g_expected_guest_returns.data())); }
 uint32_t JitExpectedReturnValidAddress() {
   static_assert(sizeof(g_expected_guest_return_valid[0]) == 1, "flag is one byte");
@@ -327,12 +328,21 @@ static inline __attribute__((always_inline)) uint32_t JitFastCall(uint32_t targe
   return 0;
 }
 
+// A callee returned: 2 when a longjmp is unwinding through this frame (it is
+// over), else `called`.
+static inline __attribute__((always_inline)) uint32_t JitAfterCall(uint32_t called, uint32_t source) {
+  if (called != 1 || !rxj::g_nonlocal_pending) return called;
+  if (rxj::R360FinishNonLocalReturn() > 0) return 2;
+  rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
+  return 0;
+}
+
 R360_JIT_HELPER(call) uint32_t r360_jit_h_call(uint32_t symbol, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
   auto* function = reinterpret_cast<xe::cpu::Function*>(uintptr_t(symbol));
   if (JitDeferTail(function->address(), flags, function->module())) return 1;
-  if (const uint32_t called = JitFastCall(function->address(), flags, source); called != 2) return called;
-  if (rxj::ResolveFunctionCallWithNestedFailure(function, flags)) return 1;
+  if (const uint32_t called = JitFastCall(function->address(), flags, source); called != 2) return JitAfterCall(called, source);
+  if (rxj::ResolveFunctionCallWithNestedFailure(function, flags)) return JitAfterCall(1, source);
   rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
   return 0;
 }
@@ -340,8 +350,8 @@ R360_JIT_HELPER(call) uint32_t r360_jit_h_call(uint32_t symbol, uint32_t flags, 
 R360_JIT_HELPER(call_addr) uint32_t r360_jit_h_call_addr(uint32_t target, uint32_t flags, uint32_t source) {
   rxj::g_current_source_address = source;
   if (JitDeferTail(target, flags, nullptr)) return 1;
-  if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return called;
-  if (rxj::g_address_resolver && rxj::ResolveAddressCallWithNestedFailure(target, flags)) return 1;
+  if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return JitAfterCall(called, source);
+  if (rxj::g_address_resolver && rxj::ResolveAddressCallWithNestedFailure(target, flags)) return JitAfterCall(1, source);
   rxj::JitRecordFailure(rxj::kHIRBlockerUnresolvedCall, xe::cpu::hir::OPCODE_CALL, source);
   return 0;
 }
@@ -350,7 +360,7 @@ R360_JIT_HELPER(call_indirect) uint32_t r360_jit_h_call_indirect(uint32_t target
   // A bclr that reaches here is not the return (checked inline).
   if (!(flags & xe::cpu::hir::CALL_POSSIBLE_RETURN)) {
     if (JitDeferTail(target, flags, nullptr)) return 2;
-    if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return called;
+    if (const uint32_t called = JitFastCall(target, flags, source); called != 2) return JitAfterCall(called, source);
   }
   bool reached_return = false, block_terminated = false;
   if (!rxj::ExecuteIndirect(uint64_t(target), flags, &reached_return, &block_terminated)) {
